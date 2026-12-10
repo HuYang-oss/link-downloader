@@ -1,4 +1,9 @@
-# 链接解析下载器
+# 链接解析下载器（macOS 移植 Fork 版）
+
+> [!NOTE]
+> **Fork 说明与致谢**：本仓库是原作者 **MoyerZhang-Claude** 的开源项目 [MoyerZhang-Claude/link-downloader](https://github.com/MoyerZhang-Claude/link-downloader)（`v2.7.0`，GPL-3.0）的 **macOS（Apple Silicon `arm64`）移植分支 Fork**。核心架构、界面设计及视频/图文/网盘/Telegram/BT 解析下载能力均归功于原作者与 Claude；本 Fork 补充了 macOS 钥匙串加密、系统受信任根证书合并、原生标题栏/托盘/Dock/Finder 交互与独立 `.app` 打包支持。
+>
+> **macOS 安装、编译与使用指南**：请直接查看 [README_MAC.md](README_MAC.md)（下方保留上游原版 Windows / Android 完整说明供参考）。
 
 免费的分享链接解析 / 下载工具：粘贴分享链接（或整段分享文本）就能下载——
 
@@ -458,6 +463,8 @@ pan\            网盘账号（加密）、网盘下载任务和设置
 
 视频解析能力来自 [yt-dlp](https://github.com/yt-dlp/yt-dlp)；网盘部分来自 [PanDL 网盘下载器](https://github.com/MoyerZhang-Claude/cloud-drive-link-parsing)。
 各平台 logo 是各自的商标，只用来标识对应的分区。
+
+本 macOS 移植 Fork 版归属并致谢上游原项目 [MoyerZhang-Claude/link-downloader](https://github.com/MoyerZhang-Claude/link-downloader)（`v2.7.0`）及原作者 **MoyerZhang-Claude**，仅面向 macOS 平台做了适配与打包支持，完整使用指南见 [README_MAC.md](README_MAC.md)。
 
 ## 许可证
 

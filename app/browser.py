@@ -14,7 +14,9 @@
 """
 import json
 import os
+import signal
 import subprocess
+import sys
 import threading
 import time
 
@@ -47,7 +49,26 @@ def _app_path(exe):
 
 
 def find_browser():
-    """电脑上的 Edge（优先）或 Chrome：返回 (路径, 名字)；都没有返回 (None, '')。"""
+    """电脑上的 Edge / Chrome：返回 (路径, 名字)；都没有返回 (None, '')。"""
+    if sys.platform == 'darwin':
+        cands = [
+            ('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', 'Chrome'),
+            (os.path.expanduser('~/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'), 'Chrome'),
+            ('/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge', 'Edge'),
+            (os.path.expanduser('~/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'), 'Edge'),
+            ('/Applications/Brave Browser.app/Contents/MacOS/Brave Browser', 'Brave'),
+            (os.path.expanduser('~/Applications/Brave Browser.app/Contents/MacOS/Brave Browser'), 'Brave'),
+            ('/Applications/Chromium.app/Contents/MacOS/Chromium', 'Chromium'),
+            (os.path.expanduser('~/Applications/Chromium.app/Contents/MacOS/Chromium'), 'Chromium'),
+            ('/Applications/Vivaldi.app/Contents/MacOS/Vivaldi', 'Vivaldi'),
+            (os.path.expanduser('~/Applications/Vivaldi.app/Contents/MacOS/Vivaldi'), 'Vivaldi'),
+        ]
+        for path, name in cands:
+            if os.path.isfile(path):
+                return path, name
+        return None, ''
+    if os.name != 'nt':
+        return None, ''
     env = os.environ.get
     roots = [env('ProgramFiles(x86)'), env('ProgramFiles'), env('LOCALAPPDATA')]
     cands = [('msedge.exe', 'Edge', r'Microsoft\Edge\Application\msedge.exe'),
@@ -63,7 +84,7 @@ def find_browser():
 
 
 def available():
-    return os.name == 'nt' and bool(find_browser()[0])
+    return sys.platform in ('win32', 'darwin') and bool(find_browser()[0])
 
 
 # ---------------------------------------------------------------- CDP 连接
@@ -235,9 +256,16 @@ class Browser:
         except AttributeError:
             pass
         if self.proc.poll() is None:
-            # 浏览器是多进程的：连它启动的子进程一起结束
-            subprocess.run(['taskkill', '/F', '/T', '/PID', str(self.proc.pid)], capture_output=True,
-                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            if os.name == 'nt':
+                # 浏览器是多进程的：连它启动的子进程一起结束
+                subprocess.run(['taskkill', '/F', '/T', '/PID', str(self.proc.pid)], capture_output=True,
+                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            else:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
         try:
             os.remove(_PORT_FILE)
         except OSError:
@@ -254,6 +282,21 @@ _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 def profile_processes():
     """用这个配置目录运行着的浏览器进程：[(进程号, 是不是主进程)]。"""
+    if os.name != 'nt':
+        needle = f'--user-data-dir={PROFILE_DIR}'
+        try:
+            out = subprocess.run(['ps', '-ax', '-o', 'pid=,args='], capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            return []
+        rows = []
+        for line in out.splitlines():
+            line = line.strip()
+            if not line or needle not in line:
+                continue
+            parts = line.split(None, 1)
+            if len(parts) == 2 and parts[0].isdigit():
+                rows.append((int(parts[0]), '--type=' not in parts[1]))
+        return rows
     needle = PROFILE_DIR.replace("'", "''")
     ps = ("Get-CimInstance Win32_Process -Filter \"Name='msedge.exe' OR Name='chrome.exe'\" | "
           f"Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains('{needle}') }} | "
@@ -291,17 +334,29 @@ def plain_open():
 
 
 def close_plain(timeout=10):
-    """关掉登录用的浏览器：先像点窗口的 × 一样正常关闭（这样 Cookie 会写回磁盘），关不掉再强制结束。"""
+    """关掉登录用的浏览器：先正常退出（让 Cookie 写回磁盘），关不掉再强制结束。"""
     procs = profile_processes()
     for pid, main in procs:
         if main:
-            subprocess.run(['taskkill', '/PID', str(pid)], capture_output=True, creationflags=_NO_WINDOW)
+            if os.name == 'nt':
+                subprocess.run(['taskkill', '/PID', str(pid)], capture_output=True, creationflags=_NO_WINDOW)
+            else:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
     t0 = time.monotonic()
     while procs and time.monotonic() - t0 < timeout:
         time.sleep(0.5)
         procs = profile_processes()
     for pid, _main in procs:
-        subprocess.run(['taskkill', '/F', '/T', '/PID', str(pid)], capture_output=True, creationflags=_NO_WINDOW)
+        if os.name == 'nt':
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(pid)], capture_output=True, creationflags=_NO_WINDOW)
+        else:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
     if procs:
         time.sleep(1)
 

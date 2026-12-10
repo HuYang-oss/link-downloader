@@ -22,6 +22,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QProgressBar, QPushBu
 
 from . import APP_NAME, APP_VERSION, app_update, icons, proc_job, ui
 from .config import DATA, ROOT
+from .platform_utils import open_path
 from .theme import c
 
 UPDATE_DIR = os.path.join(DATA, 'update')       # 下载的安装包放这里，装完下次启动时清掉
@@ -55,7 +56,7 @@ def rich(text):
     out = html.escape(text, quote=False)
     out = re.sub(r'\[([^\]]+)\]\((?:[^)]+)\)', r'\1', out)
     code_bg = _mix(c('text'), c('panel'), 0.08)
-    out = re.sub(r'`([^`]+)`', lambda m: f'<span style="font-family: Consolas, \'Cascadia Mono\', monospace; '
+    out = re.sub(r'`([^`]+)`', lambda m: f'<span style="font-family: \'SF Mono\', Menlo, Consolas, monospace; '
                                          f'background-color: {code_bg};">&nbsp;{m.group(1)}&nbsp;</span>', out)
     out = re.sub(r'\*\*([^*]+)\*\*', lambda m: f'<span style="font-weight: 600; color: {c("text").name()};">'
                                                f'{m.group(1)}</span>', out)
@@ -63,11 +64,15 @@ def rich(text):
 
 
 def installed_copy():
-    """是不是用安装包装的（程序文件夹里有卸载程序）：只有这种才能用新的安装包直接升级。"""
+    """是不是用安装包装的（Windows 专属）：只有这种才能用新的安装包直接升级。"""
+    if sys.platform != 'win32':
+        return False
     return bool(getattr(sys, 'frozen', False)) and os.path.exists(os.path.join(ROOT, 'unins000.exe'))
 
 
 def can_install(rel):
+    if sys.platform != 'win32':
+        return False
     return bool(installed_copy() and rel.get('digest') and rel.get('download')
                 and (rel.get('name') or '').endswith('-setup.exe'))
 
@@ -94,7 +99,7 @@ def run_installer(path):
             subprocess.Popen([path, '/SILENT', '/NORESTART'], close_fds=True,
                              creationflags=getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0))
         except OSError:
-            os.startfile(path, 'open', '/SILENT /NORESTART')
+            open_path(path)
 
 
 class UpdateHint(ui._HoverButton):

@@ -1,19 +1,21 @@
-"""Windows 单实例锁及唤醒通知；进程退出后由系统自动释放。"""
+"""单实例锁及唤醒通知（Windows Mutex + Event；macOS/Unix flock + Unix Socket）。"""
 import ctypes
 import hashlib
 import os
+import socket
 import sys
+import threading
+import time
 from ctypes import wintypes
 
 
 def default_name():
-    """锁的名字跟着数据目录走：同一份数据只能开一个软件。
-    数据目录是系统默认的 %APPDATA%/VideoDownloader 时用固定的名字（和旧版本互相认得出）；
-    用环境变量把 APPDATA 指到别处（便携使用、测试）时是另一份数据，可以和正常那份同时开。"""
+    """锁的名字跟着数据目录走：同一份数据只能开一个软件。"""
     from .config import DATA
     base = 'VideoDownloader.App'
     if sys.platform != 'win32':
-        return base
+        digest = hashlib.sha1(os.path.abspath(DATA).encode('utf-8')).hexdigest()[:12]
+        return f'linkdownloader-{digest}'
     try:
         buf = ctypes.create_unicode_buffer(wintypes.MAX_PATH)
         ctypes.windll.shell32.SHGetFolderPathW(None, 0x001a, None, 0, buf)       # CSIDL_APPDATA
@@ -29,8 +31,14 @@ class SingleInstance:
     def __init__(self, name=None):
         name = name or default_name()
         self._mutex = self._event = None
+        self._lock_fd = None
+        self._sock = None
+        self._sock_path = None
+        self._stop_srv = threading.Event()
+        self._activate_flag = threading.Event()
         self.primary = True
         if sys.platform != 'win32':
+            self._init_posix(name)
             return
         self._kernel = ctypes.WinDLL('kernel32', use_last_error=True)
         for name_, args, result in (
@@ -63,10 +71,102 @@ class SingleInstance:
             self.close()
             raise
 
+    def _init_posix(self, name):
+        import fcntl
+        from .config import DATA
+        os.makedirs(DATA, exist_ok=True)
+        lock_file = os.path.join(DATA, '.instance.lock')
+        # macOS AF_UNIX 路径最长 104 字节，统一放在 /tmp 短路径下
+        digest = hashlib.sha1(name.encode('utf-8')).hexdigest()[:12]
+        self._sock_path = f'/tmp/linkdownloader-{digest}.sock'
+        self._lock_fd = open(lock_file, 'a+', encoding='utf-8')
+        try:
+            fcntl.flock(self._lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self.primary = False
+            self._lock_fd.close()
+            self._lock_fd = None
+            self._notify_existing()
+            return
+        try:
+            if os.path.exists(self._sock_path):
+                os.unlink(self._sock_path)
+        except OSError:
+            pass
+        try:
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(self._sock_path)
+            srv.listen(4)
+            srv.settimeout(0.5)
+            self._sock = srv
+            threading.Thread(target=self._serve_posix, daemon=True, name='single-instance').start()
+        except OSError:
+            pass
+
+    def _notify_existing(self):
+        for _ in range(5):
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
+                    cli.settimeout(0.5)
+                    cli.connect(self._sock_path)
+                    cli.sendall(b'ACTIVATE')
+                return
+            except OSError:
+                time.sleep(0.1)
+
+    def _serve_posix(self):
+        while not self._stop_srv.is_set() and self._sock is not None:
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                data = conn.recv(64)
+                if data and b'ACTIVATE' in data:
+                    self._activate_flag.set()
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
     def activation_requested(self):
+        if sys.platform != 'win32':
+            if self._activate_flag.is_set():
+                self._activate_flag.clear()
+                return True
+            return False
         return bool(self._event and self._kernel.WaitForSingleObject(self._event, 0) == 0)
 
     def close(self):
+        self._stop_srv.set()
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        if self._sock_path and self.primary:
+            try:
+                if os.path.exists(self._sock_path):
+                    os.unlink(self._sock_path)
+            except OSError:
+                pass
+        if self._lock_fd is not None:
+            try:
+                import fcntl
+                fcntl.flock(self._lock_fd.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                self._lock_fd.close()
+            except OSError:
+                pass
+            self._lock_fd = None
         if self._mutex:
             if self.primary:
                 self._kernel.ReleaseMutex(self._mutex)

@@ -2,13 +2,17 @@
 
 B站登录、网站 Cookie 这类能直接当成账号用的东西不落明文：
 - Windows：用系统的 DPAPI 加密，只有当前 Windows 用户能解开（和谷歌云盘令牌、网盘账号同一种做法）。
+- macOS：主密钥保存在系统钥匙串（Keychain），本地以 AES-256-GCM 加密落盘。
 - 安卓：android_bridge 启动时用 set_backend() 装上 Kotlin 端的加解密（密钥在 Android Keystore 里，导不出来）。
 文件格式：4 字节标记 + 密文。读出来只放在内存里，不写临时文件。
 """
 import ctypes
 import http.cookiejar
 import json
+import logging
 import os
+import subprocess
+import sys
 import threading
 
 MAGIC = b'VDS1'             # 加密的
@@ -16,6 +20,89 @@ MAGIC_PLAIN = b'VDS0'       # 这个平台没有可用的加密（只在开发�
 
 _backend = None             # (加密函数, 解密函数)：bytes -> bytes
 _lock = threading.Lock()
+_mac_key_lock = threading.Lock()
+_mac_key_bytes = None
+_mac_key_failed = False
+
+_KEYCHAIN_SERVICE = 'com.linkdownloader.mac.masterkey'
+_KEYCHAIN_ACCOUNT = 'default'
+_log = logging.getLogger(__name__)
+
+
+def _read_keychain_hex():
+    r = subprocess.run(
+        ['/usr/bin/security', 'find-generic-password', '-s', _KEYCHAIN_SERVICE, '-a', _KEYCHAIN_ACCOUNT, '-w'],
+        capture_output=True, text=True, timeout=10,
+    )
+    if r.returncode != 0:
+        return None
+    s = (r.stdout or '').strip()
+    if len(s) == 64:
+        try:
+            bytes.fromhex(s)
+            return s
+        except ValueError:
+            return None
+    return None
+
+
+def _write_keychain_hex(hex_key):
+    cmd = f'add-generic-password -U -s "{_KEYCHAIN_SERVICE}" -a "{_KEYCHAIN_ACCOUNT}" -w "{hex_key}"\n'
+    r = subprocess.run(['/usr/bin/security', '-i'], input=cmd, capture_output=True, text=True, timeout=10)
+    if r.returncode != 0:
+        raise OSError(f'写入 macOS 钥匙串失败: {(r.stderr or "").strip()}')
+
+
+def _get_mac_key():
+    global _mac_key_bytes, _mac_key_failed
+    if sys.platform != 'darwin':
+        return None
+    if _mac_key_bytes is not None:
+        return _mac_key_bytes
+    if _mac_key_failed:
+        return None
+    with _mac_key_lock:
+        if _mac_key_bytes is not None:
+            return _mac_key_bytes
+        if _mac_key_failed:
+            return None
+        try:
+            hx = _read_keychain_hex()
+            if not hx:
+                hx = os.urandom(32).hex()
+                _write_keychain_hex(hx)
+            _mac_key_bytes = bytes.fromhex(hx)
+            return _mac_key_bytes
+        except Exception as e:  # noqa: BLE001
+            _mac_key_failed = True
+            _log.warning('macOS 钥匙串不可用，登录凭据将回退为本地保存: %s', e)
+            return None
+
+
+def get_macos_master_key_hex():
+    """供 Go 网盘引擎（PAN_ENGINE_KEY）使用的 64 位十六进制密钥。"""
+    key = _get_mac_key()
+    return key.hex() if key else ''
+
+
+def _mac_aes_gcm(data, protect_mode):
+    from Cryptodome.Cipher import AES
+    key = _get_mac_key()
+    if not key:
+        raise OSError('macOS 钥匙串密钥不可用')
+    if protect_mode:
+        nonce = os.urandom(12)
+        cipher = AES.new(key, AES.MODE_GCM, nonce=nonce)
+        ct, tag = cipher.encrypt_and_digest(data)
+        return nonce + tag + ct
+    if len(data) < 28:
+        raise ValueError('加密数据不完整')
+    nonce, tag, ct = data[:12], data[12:28], data[28:]
+    cipher = AES.new(key, AES.MODE_GCM, nonce=nonce)
+    try:
+        return cipher.decrypt_and_verify(ct, tag)
+    except ValueError as e:
+        raise OSError('macOS 钥匙串解密校验失败') from e
 
 
 def set_backend(protect_fn, unprotect_fn):
@@ -46,8 +133,12 @@ def dpapi(data, protect):
 
 
 def available():
-    """这台设备能不能真的加密（安卓装了 Keystore 后端，或者是 Windows）"""
-    return bool(_backend) or os.name == 'nt'
+    """这台设备能不能真的加密（安卓装了 Keystore 后端、Windows DPAPI 或 macOS Keychain）"""
+    if _backend or os.name == 'nt':
+        return True
+    if sys.platform == 'darwin':
+        return _get_mac_key() is not None
+    return False
 
 
 def protect(data):
@@ -55,6 +146,8 @@ def protect(data):
         return MAGIC + _backend[0](data)
     if os.name == 'nt':
         return MAGIC + dpapi(data, True)
+    if sys.platform == 'darwin' and _get_mac_key() is not None:
+        return MAGIC + _mac_aes_gcm(data, True)
     return MAGIC_PLAIN + data
 
 
@@ -68,6 +161,8 @@ def unprotect(blob):
         return _backend[1](body)
     if os.name == 'nt':
         return dpapi(body, False)
+    if sys.platform == 'darwin':
+        return _mac_aes_gcm(body, False)
     raise OSError('这台设备解不开这个文件')
 
 
@@ -78,8 +173,13 @@ def write(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + '.tmp'
     with _lock:
-        with open(tmp, 'wb') as f:
-            f.write(blob)
+        if os.name != 'nt':
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'wb') as f:
+                f.write(blob)
+        else:
+            with open(tmp, 'wb') as f:
+                f.write(blob)
         os.replace(tmp, path)
 
 

@@ -15,7 +15,7 @@ from .theme import c
 
 TITLE_H = 36            # 顶部可以拖动窗口的高度（逻辑像素）：和 Claude 桌面 App 主窗口的标题栏一样高
 BTN_W = 46
-CAPTION_W = BTN_W * 3   # 右上角三个窗口按钮占的宽度：放在标题栏这一行的页面按钮要让开这一段
+CAPTION_W = BTN_W * 3 if sys.platform == 'win32' else 0   # macOS 用系统原生标题栏，右侧无需留出 Windows 窗口按钮位
 
 WM_NCCALCSIZE, WM_NCHITTEST = 0x0083, 0x0084
 WM_POWERBROADCAST, PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC = 0x0218, 0x0007, 0x0012

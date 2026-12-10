@@ -20,9 +20,10 @@ import time
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from . import APP_VERSION
+from . import APP_VERSION, secure_store
 from .bilibili import DATA_DIR as USER_DIR
 from .config import ROOT
+from .platform_utils import IS_MAC, exe_name, system_proxy
 
 log = logging.getLogger(__name__)
 
@@ -71,14 +72,17 @@ def magnet_links(text):
 
 
 def engine_path():
-    """打包版在 _internal 里；源码运行时在 pan/bin（用 编译网盘引擎.bat 生成）。"""
+    """打包版在 _internal / Frameworks 里；源码运行时在 pan/bin。"""
+    name = exe_name('pan-engine')
     if getattr(sys, 'frozen', False):
-        return os.path.join(getattr(sys, '_MEIPASS', os.path.dirname(sys.executable)), 'pan-engine.exe')
-    return os.path.join(ROOT, 'pan', 'bin', 'pan-engine.exe')
+        return os.path.join(getattr(sys, '_MEIPASS', os.path.dirname(sys.executable)), name)
+    return os.path.join(ROOT, 'pan', 'bin', name)
 
 
 def migrate_pandl_accounts():
-    """用过 PanDL 网盘下载器时，把它保存的网盘账号复制过来（同一个 Windows 用户才能解密，换电脑无效）。"""
+    """用过 PanDL 网盘下载器时，把它保存的网盘账号复制过来（Windows）。"""
+    if os.name != 'nt':
+        return
     src = os.path.join(OLD_PANDL_DIR, 'accounts.dat')
     dst = os.path.join(DATA_DIR, 'accounts.dat')
     if os.path.isfile(src) and not os.path.exists(dst):
@@ -141,10 +145,20 @@ class Engine(QObject):
             return
         migrate_pandl_accounts()
         os.makedirs(DATA_DIR, exist_ok=True)
+        env = os.environ.copy()
+        if IS_MAC:
+            key = secure_store.get_macos_master_key_hex()
+            if key:
+                env['PAN_ENGINE_KEY'] = key
+            if not any(env.get(k) for k in ('HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy')):
+                sp = system_proxy()
+                if sp:
+                    env['HTTP_PROXY'] = env['HTTPS_PROXY'] = sp
         try:
             self.proc = subprocess.Popen(
                 [exe, '-data', DATA_DIR, '-download', download_dir, '-app-version', APP_VERSION],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=env,
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         except OSError as e:
             self._fail(f'网盘解析组件启动失败：{e}')

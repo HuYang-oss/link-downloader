@@ -1,24 +1,18 @@
-"""子进程跟着软件一起退出（Windows Job Object）。
-
-Windows 上父进程退出不会带走子进程：退出软件时如果正在合并音视频、生成弹幕版，ffmpeg 会留在后台继续跑，
-占着 CPU 和文件，用户还看不到；软件崩溃时网盘引擎、内置浏览器也会留下。
-
-做法：启动时建一个「关闭时结束所有成员」的 Job，之后用 subprocess 启动的每个子进程都放进去
-（ffmpeg / ffprobe、yt-dlp 调用的 Deno、网盘引擎、内置浏览器……它们再启动的进程也自动在里面）。
-软件不管怎么结束（正常退出、崩溃、被任务管理器结束），系统关掉 Job 句柄时会把里面的进程全部结束。
-
-软件自己不进 Job：用 os.startfile 打开的播放器、资源管理器是用户要留着用的，不能跟着软件一起关。
-需要留下来的子进程（重启软件时的新进程）用 `with proc_job.detached():` 启动。
-"""
+"""子进程跟着软件一起退出（Windows Job Object；macOS/Unix Popen 跟踪 + atexit 清理）。"""
+import atexit
 import ctypes
 import subprocess
 import sys
 import threading
+import weakref
 from contextlib import contextmanager
 from ctypes import wintypes
 
 _job = None
+_posix_installed = False
 _local = threading.local()
+_tracked = weakref.WeakSet()
+_track_lock = threading.Lock()
 
 _KILL_ON_JOB_CLOSE = 0x2000
 _EXTENDED_LIMIT_INFORMATION = 9
@@ -43,13 +37,46 @@ class _ExtendedLimits(ctypes.Structure):
                 ('PeakProcessMemoryUsed', ctypes.c_size_t), ('PeakJobMemoryUsed', ctypes.c_size_t)]
 
 
+def terminate_all(timeout=1.5):
+    """结束尚未退出的受管子进程（macOS/Unix 退出前调用）。"""
+    with _track_lock:
+        procs = [p for p in list(_tracked) if p.poll() is None]
+    for p in procs:
+        try:
+            p.terminate()
+        except OSError:
+            pass
+    for p in procs:
+        if p.poll() is not None:
+            continue
+        try:
+            p.wait(timeout=max(0.1, timeout / max(1, len(procs))))
+        except subprocess.TimeoutExpired:
+            try:
+                p.kill()
+            except OSError:
+                pass
+
+
 def install():
-    """程序启动时调用一次。返回是否生效（不是 Windows、或系统不允许时返回 False，软件照常运行）。"""
-    global _job
-    if _job is not None:
+    """程序启动时调用一次。"""
+    global _job, _posix_installed
+    if _job is not None or _posix_installed:
         return True
     if sys.platform != 'win32':
-        return False
+        _posix_installed = True
+        original = subprocess.Popen.__init__
+
+        def init(self, *args, **kwargs):
+            original(self, *args, **kwargs)
+            if getattr(_local, 'detached', 0):
+                return
+            with _track_lock:
+                _tracked.add(self)
+
+        subprocess.Popen.__init__ = init
+        atexit.register(terminate_all)
+        return True
     try:
         k32 = ctypes.WinDLL('kernel32', use_last_error=True)
         k32.CreateJobObjectW.restype = wintypes.HANDLE

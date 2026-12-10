@@ -33,6 +33,7 @@ from .episode_dialog import EpisodeDialog
 from .folder_dialog import FolderDialog, TextDialog
 from .cloud_ui import CloudMixin, task_cloud_text
 from .pan_ui import PanMixin
+from .platform_utils import IS_MAC, open_path, play_notify_sound, reveal_in_file_manager
 from .search_panel import SearchPanel
 from .history import PAN, VIDEO, History, video_key
 from .hotkey import GlobalHotkey
@@ -101,17 +102,16 @@ greeting = greetings.greeting       # 首页问候语：按时间、星期、节
 
 
 def reveal_in_explorer(path):
-    if path and os.path.exists(path):
-        subprocess.Popen(['explorer', '/select,', os.path.normpath(path)])
-    elif path and os.path.isdir(os.path.dirname(path)):
-        os.startfile(os.path.dirname(path))
+    reveal_in_file_manager(path)
 
 
 def app_icon_path():
-    for base in (ROOT, getattr(sys, '_MEIPASS', ROOT)):
-        p = os.path.join(base, 'app', 'icon.ico')
-        if os.path.isfile(p):
-            return p
+    names = ('icon.png', 'icon.ico') if IS_MAC else ('icon.ico', 'icon.png')
+    for base in (getattr(sys, '_MEIPASS', ROOT), ROOT):
+        for n in names:
+            p = os.path.join(base, 'app', n)
+            if os.path.isfile(p):
+                return p
     return ''
 
 
@@ -489,7 +489,7 @@ class HistoryRow(QWidget):
         oh.setContentsMargins(0, 0, 0, 0)
         oh.setSpacing(2)
         for icon, tip, slot, ok in (
-                ('play_circle', '打开', lambda: os.startfile(h['filepath']), exists),
+                ('play_circle', '打开', lambda: open_path(h['filepath']), exists),
                 ('folder', '打开所在文件夹', lambda: reveal_in_explorer(h['filepath']), exists),
                 ('refresh', '重新解析', lambda: win._reparse_url(h['url']), True),
                 ('trash', '删除这条记录（不删文件）', lambda: win._delete_history(h['id']), True),
@@ -517,7 +517,7 @@ class HistoryRow(QWidget):
 
     def mouseDoubleClickEvent(self, e):
         if self.exists:
-            os.startfile(self.h['filepath'])
+            open_path(self.h['filepath'])
 
     def paintEvent(self, e):
         if self.underMouse():
@@ -607,6 +607,9 @@ class _NavFilter(QObject):
         self.win = win
 
     def eventFilter(self, obj, ev):
+        if (IS_MAC and ev.type() == QEvent.ApplicationActivate and getattr(self.win, '_shown_once', False)
+                and (not self.win.isVisible() or self.win.isMinimized())):
+            QTimer.singleShot(0, self.win._show_from_tray)
         if (ev.type() == QEvent.MouseButtonPress and ev.button() in (Qt.BackButton, Qt.ForwardButton)
                 and isinstance(obj, QWidget) and obj.window() is self.win
                 and QApplication.activePopupWidget() is None and QApplication.activeModalWidget() is None):
@@ -838,9 +841,11 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         QTimer.singleShot(700, self._resume_retry)
         QTimer.singleShot(1500, self._secure_cookies)
         if not ffmpeg_dir():
-            QTimer.singleShot(300, lambda: ui.alert(
-                self, '没有找到 ffmpeg', '程序目录下的 ffmpeg 文件夹不见了：YouTube、B站 等需要合并音视频的高清格式将无法下载。\n'
-                                       '重新安装软件可以恢复。'))
+            tip = ('未在系统路径或程序目录找到 ffmpeg：YouTube、B站 等需要合并音视频的高清格式将无法下载。\n'
+                   '可通过 Homebrew 运行 brew install ffmpeg 安装。' if IS_MAC else
+                   '程序目录下的 ffmpeg 文件夹不见了：YouTube、B站 等需要合并音视频的高清格式将无法下载。\n'
+                   '重新安装软件可以恢复。')
+            QTimer.singleShot(300, lambda: ui.alert(self, '没有找到 ffmpeg', tip))
 
     # ------------------------------------------------------------ 界面
     def _build_ui(self):
@@ -1254,7 +1259,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
 
     def _open_recent(self, h):
         if h['filepath'] and os.path.exists(h['filepath']):
-            os.startfile(h['filepath'])
+            open_path(h['filepath'])
         else:
             self.notify('文件已被移动或删除，可以右键「重新解析」再下载一次', 'error')
 
@@ -1263,7 +1268,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         m = ui.popup_menu(self)
         ic = lambda name: icons.icon(name, c('text2'))   # noqa: E731
         exists = bool(h['filepath']) and os.path.exists(h['filepath'])
-        a = m.addAction(ic('play_circle'), '打开', lambda: os.startfile(h['filepath']))
+        a = m.addAction(ic('play_circle'), '打开', lambda: open_path(h['filepath']))
         a.setEnabled(exists)
         a = m.addAction(ic('folder'), '打开所在文件夹', lambda: reveal_in_explorer(h['filepath']))
         a.setEnabled(exists)
@@ -1823,7 +1828,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         w = clear_widget()
         v = QVBoxLayout(w)
         # 大标题放在标题栏那一行（TITLE_H）下面再空 12px：窗口窄时右边的按钮正好在最小化 / 关闭下面，不能挨着
-        v.setContentsMargins(0, TITLE_H + 12, 0, 12)
+        v.setContentsMargins(0, 20 if IS_MAC else TITLE_H + 12, 0, 12)
         v.setSpacing(6)
         h = QHBoxLayout()
         h.setSpacing(8)
@@ -2732,7 +2737,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                             f'{when} 下载的：{os.path.basename(done_before[0]["filepath"])}',
                             (('取消', None, ''), ('重新下载', 'again', ''), ('打开已有文件', 'open', 'primary')), width=520)
             if choice == 'open':
-                os.startfile(done_before[0]['filepath'])
+                open_path(done_before[0]['filepath'])
                 return False
             if choice != 'again':
                 return False
@@ -2905,7 +2910,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         # 有弹幕版时优先打开弹幕版（弹幕流畅，任何播放器都能看）
         path = task.burned_path if task.burned_path and os.path.exists(task.burned_path) else task.filepath
         if path and os.path.exists(path):
-            os.startfile(path)
+            open_path(path)
         else:
             self.notify('文件不存在（可能已被移动或删除）', 'error')
 
@@ -3013,11 +3018,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         if self.settings.notify_done and not self.isActiveWindow() and n > 1:
             self._tray_message('全部下载完成', msg)
         if self.settings.notify_sound:
-            try:
-                import winsound
-                winsound.MessageBeep(winsound.MB_ICONASTERISK)
-            except Exception:  # noqa: BLE001
-                QApplication.beep()
+            play_notify_sound()
         if self.settings.open_dir_when_done:
             self._open_dir()
 
@@ -3252,6 +3253,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self._notify_submitted(res)
 
     def _apply_hotkey(self, silent=False):
+        if IS_MAC:
+            self.hotkey.unregister()
+            return
         seq = (self.settings.hotkey or '').strip()
         if not seq:
             self.hotkey.unregister()
@@ -3548,7 +3552,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         if task.status in (core.DONE, core.EXISTS):
             m.addAction(ic('play_circle'), '打开文件', lambda: self._open_file(task))
             if task.burned_path and os.path.exists(task.burned_path) and task.filepath and task.filepath != task.burned_path:
-                m.addAction(ic('film'), '打开原视频（不带弹幕）', lambda: os.startfile(task.filepath))
+                m.addAction(ic('film'), '打开原视频（不带弹幕）', lambda: open_path(task.filepath))
         m.addAction(ic('folder'), '打开所在文件夹',
                     lambda: reveal_in_explorer(task.filepath or task._expected_name or task.out_dir))
         if task.status in (core.FAILED, core.CANCELED, core.PAUSED):
@@ -3586,7 +3590,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
     def _open_dir(self):
         d = self.settings.download_dir
         os.makedirs(d, exist_ok=True)
-        os.startfile(d)
+        open_path(d)
 
     def _open_settings(self, page=None):
         if self.settings_panel is None:
@@ -3894,8 +3898,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             if not self.settings.tray_hint_shown:
                 self.settings.tray_hint_shown = True
                 self._save_settings()
+                shortcut_tip = '托盘菜单或 Dock 图标' if IS_MAC else (self.settings.hotkey or '托盘菜单')
                 self._tray_message(APP_NAME, '软件已缩小到托盘，下载会继续进行。\n'
-                                             f'按 {self.settings.hotkey or "托盘菜单"} 可以解析剪贴板里的链接；'
+                                             f'通过 {shortcut_tip} 可以随时唤回或解析剪贴板里的链接；'
                                              '右键托盘图标选「退出」才会真正退出。')
             return
         self._really_quit = False
@@ -3924,6 +3929,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             except Exception as e:  # noqa: BLE001
                 log.warning('关闭内置浏览器失败: %s', e)
         self.hotkey.unregister()
+        proc_job.terminate_all()
         if self.tray:
             self.tray.hide()
         event.accept()

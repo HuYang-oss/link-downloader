@@ -962,11 +962,12 @@ def write_xlsx(result, path):
         attrs = ' outlineLevel="1"' if level else ''
         sheet.append(f'<row r="{n}"{attrs}>' + ''.join(cells) + '</row>')
     sheet.append(f'</sheetData><autoFilter ref="A1:{_col(len(cols) - 1)}{len(rows) + 1}"/></worksheet>')
+    _xlsx_font = 'PingFang SC' if os.uname().sysname == 'Darwin' else 'Microsoft YaHei'
     styles = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
               '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-              '<fonts count="3"><font><sz val="11"/><name val="Microsoft YaHei"/></font>'
-              '<font><b/><sz val="11"/><name val="Microsoft YaHei"/></font>'
-              '<font><sz val="11"/><color rgb="FF6B6A65"/><name val="Microsoft YaHei"/></font></fonts>'
+              f'<fonts count="3"><font><sz val="11"/><name val="{_xlsx_font}"/></font>'
+              f'<font><b/><sz val="11"/><name val="{_xlsx_font}"/></font>'
+              f'<font><sz val="11"/><color rgb="FF6B6A65"/><name val="{_xlsx_font}"/></font></fonts>'
               '<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>'
               '<fill><patternFill patternType="solid"><fgColor rgb="FFF3F3F0"/></patternFill></fill></fills>'
               '<borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs>'
