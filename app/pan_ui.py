@@ -23,7 +23,7 @@ from .history import PAN
 from .pan import (
     COMPLETED, FAILED, LOGIN_PROVIDERS, PAUSED, PROVIDERS, QUEUED, RUNNING, Batch, Engine, fmt_bytes, human_eta, now,
 )
-from .platform_utils import open_path, play_notify_sound, reveal_in_file_manager
+from .platform_utils import IS_MAC, open_path, play_notify_sound, reveal_in_file_manager
 from .theme import c
 from .ui import Card, HLine, IconButton, PlatformTag, ProgressLine, SelectButton, Spark
 from .widgets import ElidedLabel
@@ -1193,7 +1193,8 @@ class QRLoginDialog(QDialog):
         self.status = _label('正在获取二维码…', 'meta')
         self.status.setAlignment(Qt.AlignCenter)
         v.addWidget(self.status)
-        note = _label('登录信息加密保存在本机（只有当前 Windows 用户能解开），只用于下载网盘分享。', 'hint', wrap=True)
+        key_desc = '由 macOS 钥匙串保护' if IS_MAC else '只有当前 Windows 用户能解开'
+        note = _label(f'登录信息加密保存在本机（{key_desc}），只用于下载网盘分享。', 'hint', wrap=True)
         v.addWidget(note)
         btns = QHBoxLayout()
         token = _button('粘贴凭证登录…', self._token, 'ghost')
@@ -1341,7 +1342,7 @@ class PanMixin:
         if self.history:
             for row in self.history.batches(('active', 'done')):
                 self.pan_batches[row['id']] = Batch(row)
-        QTimer.singleShot(300, lambda: self.pan.start(self.settings.download_dir))
+        QTimer.singleShot(300, lambda: self.pan.start(self.settings.download_dir, (self.settings.proxy or '').strip()))
 
     def _pan_on_ready(self, data):
         self._pan_apply_proxy()
@@ -1355,6 +1356,8 @@ class PanMixin:
                 continue
             self._pan_add_view(b)
         self._pan_started = True
+        if hasattr(self, '_consume_pending_opens'):
+            QTimer.singleShot(0, self._consume_pending_opens)
 
     def _pan_apply_proxy(self):
         """网盘和视频用同一个代理设置（网盘部分重启软件后生效）。"""

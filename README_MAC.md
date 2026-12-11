@@ -30,8 +30,8 @@ brew install go ffmpeg
 git clone https://github.com/HuYang-oss/link-downloader.git
 cd link-downloader
 
-# 3. 使用 uv 创建 Python 3.13 虚拟环境并安装依赖
-uv venv --python 3.13 .venv
+# 3. 使用 uv 创建 Python 3.13 虚拟环境并安装依赖（推荐加 --seed 安装 pip；不加时软件更新内核也会自动回退 uv pip）
+uv venv --python 3.13 --seed .venv
 uv pip install --python .venv/bin/python -r requirements.txt
 ```
 
@@ -58,7 +58,7 @@ uv pip install --python .venv/bin/python -r requirements.txt
 - **数据目录**：`~/Library/Application Support/LinkDownloader`（可通过环境变量 `LINK_DOWNLOADER_DATA_DIR` 覆盖）
 - **默认下载目录**：`~/Downloads/链接解析下载器`
 - **Telegram 内置 API 凭据**：遵循上游开源安全约定，仓库默认不含 `pan/internal/provider/telegram/builtin/api.txt`。源码编译版使用 Telegram 功能时，可在 Telegram 登录窗口直接填写自己的 `api_id` / `api_hash`（前往 `my.telegram.org` 申请），或将凭据写入 `pan/internal/provider/telegram/builtin/api.txt` 后重新运行 `./scripts/build_mac_app.sh`。
-- **系统级全局快捷键**：macOS 版未拦截系统级全局热键（免去辅助功能权限配置），可直接使用窗口内 `Cmd+K` 或顶部菜单栏托盘菜单快速解析剪贴板。
+- **系统级全局快捷键**：macOS 版已通过原生 Carbon `RegisterEventHotKey` 支持系统级全局热键（免去辅助功能权限配置，默认 `Ctrl+Alt+D`，可在 设置 → 常规 中自定义为 `Cmd+Shift+D` 等）；窗口内支持 `⌘K` 打开搜索、`⌘[` / `⌘]` 前进后退、`⌘L` 新建解析。
 
 ## 自动化测试
 

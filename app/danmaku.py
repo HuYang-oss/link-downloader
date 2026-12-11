@@ -238,18 +238,47 @@ def _work_dir(out_path):
 # 满屏滚动文字很费码率：不限的话 60 帧版本会是原视频的 10 倍大，这里按原码率的 3.5 倍封顶，文字依然清晰。
 
 
-def _encoder_args(ffprobe, video, fps):
-    kbps = 0
+_VT_CACHE = {}
+
+
+def _has_videotoolbox(ffmpeg):
+    if not IS_MAC or not ffmpeg:
+        return False
+    cached = _VT_CACHE.get(ffmpeg)
+    if cached is not None:
+        return cached
+    ok = False
+    try:
+        r = subprocess.run(
+            [ffmpeg, '-hide_banner', '-encoders'],
+            capture_output=True, text=True, timeout=10,
+        )
+        ok = r.returncode == 0 and 'h264_videotoolbox' in (r.stdout or '')
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    _VT_CACHE[ffmpeg] = ok
+    return ok
+
+
+def _probe_kbps(ffprobe, video):
     try:
         out = subprocess.run([ffprobe, '-v', 'error', '-select_streams', 'v:0', '-show_entries',
                               'stream=bit_rate:format=bit_rate', '-of', 'default=nw=1:nk=1', video],
                              capture_output=True, text=True, timeout=20, creationflags=_NO_WINDOW).stdout
-        kbps = max((int(x) for x in out.split() if x.isdigit()), default=0) // 1000
+        return max((int(x) for x in out.split() if x.isdigit()), default=0) // 1000
     except (OSError, subprocess.SubprocessError, ValueError):
-        pass
+        return 0
+
+
+def _encoder_args(ffprobe, video, fps, ffmpeg=None, hw_encode=False):
+    kbps = _probe_kbps(ffprobe, video)
     cap = min(16000, max(3000, int((kbps or 1700) * 3.5 * (1.4 if fps > 60 else 1.0))))
-    return ['-c:v:0', 'libx264', '-preset', 'faster', '-crf', '23', '-maxrate', f'{cap}k', '-bufsize', f'{cap * 2}k',
-            '-pix_fmt:v:0', 'yuv420p']
+    if hw_encode and _has_videotoolbox(ffmpeg):
+        target = min(cap, max(2500, int((kbps or 2000) * 2.2 * (1.3 if fps > 60 else 1.0))))
+        return (['-c:v:0', 'h264_videotoolbox', '-b:v:0', f'{target}k', '-maxrate', f'{cap}k',
+                 '-bufsize', f'{cap * 2}k', '-allow_sw', '1', '-pix_fmt:v:0', 'yuv420p'], True)
+    return (['-c:v:0', 'libx264', '-preset', 'faster', '-crf', '23', '-maxrate', f'{cap}k',
+             '-bufsize', f'{cap * 2}k', '-pix_fmt:v:0', 'yuv420p'], False)
 
 
 def _has_cover(ffprobe, video):
@@ -262,7 +291,45 @@ def _has_cover(ffprobe, video):
         return False
 
 
-def burn(ffmpeg, video, ass_file, out_path, fps=60, duration=None, on_progress=None, should_stop=None):
+def _posix_child_setup():
+    try:
+        os.setsid()
+    except OSError:
+        pass
+    try:
+        os.nice(10)
+    except OSError:
+        pass
+
+
+def _run_burn_once(ffmpeg, video, maps, fps, enc_args, work, tmp_out, duration=None, on_progress=None, should_stop=None):
+    cmd = [ffmpeg, '-hide_banner', '-v', 'error', '-y', '-i', video, *maps,
+           '-filter:v:0', f'fps={fps},ass=dm.ass', *enc_args,
+           '-c:a', 'copy', '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', tmp_out]
+    kw = {'preexec_fn': _posix_child_setup} if os.name != 'nt' else {}
+    proc = subprocess.Popen(cmd, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            creationflags=_NO_WINDOW | _LOW_PRIORITY, text=True, encoding='utf-8', errors='replace',
+                            **kw)
+    err_lines = []
+    t_err = threading.Thread(target=lambda: err_lines.extend(proc.stderr), daemon=True)
+    t_err.start()
+    for line in proc.stdout:
+        if should_stop and should_stop():
+            proc.kill()
+            proc.wait()
+            raise InterruptedError('cancelled')
+        if line.startswith('out_time_us=') and duration and on_progress:
+            try:
+                on_progress(min(1.0, int(line.split('=', 1)[1]) / 1e6 / duration))
+            except ValueError:
+                pass
+    proc.wait()
+    t_err.join(timeout=1)
+    if proc.returncode != 0 or not os.path.exists(tmp_out):
+        raise RuntimeError(''.join(err_lines[-5:]).strip() or f'ffmpeg 退出码 {proc.returncode}')
+
+
+def burn(ffmpeg, video, ass_file, out_path, fps=60, duration=None, on_progress=None, should_stop=None, hw_encode=False):
     """把 ASS 弹幕按 fps 帧率画进视频；被取消时抛 InterruptedError。"""
     work = _work_dir(out_path)
     try:
@@ -272,33 +339,23 @@ def burn(ffmpeg, video, ass_file, out_path, fps=60, duration=None, on_progress=N
         ffprobe = os.path.join(os.path.dirname(ffmpeg), exe_name('ffprobe'))
         if not os.path.isfile(ffprobe):
             ffprobe = shutil.which('ffprobe') or 'ffprobe'
-        has_cover = _has_cover(ffprobe, os.path.abspath(video))
-        # 弹幕只画到主画面上；原视频里嵌的封面（attached_pic）原样带过去，资源管理器里照样显示封面
+        abs_video = os.path.abspath(video)
+        has_cover = _has_cover(ffprobe, abs_video)
+        # 弹幕只画到主画面上；原视频里嵌的封面（attached_pic）原样带过去，文件管理器里照样显示封面
         maps = ['-map', '0:v:0', '-map', '0:a?'] + (
             ['-map', '0:v:1', '-c:v:1', 'copy', '-disposition:v:1', 'attached_pic'] if has_cover else [])
-        cmd = [ffmpeg, '-hide_banner', '-v', 'error', '-y', '-i', os.path.abspath(video), *maps,
-               '-filter:v:0', f'fps={fps},ass=dm.ass',
-               *_encoder_args(ffprobe, os.path.abspath(video), fps),
-               '-c:a', 'copy', '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', tmp_out]
-        kw = {'preexec_fn': (lambda: os.nice(10))} if os.name != 'nt' else {}
-        proc = subprocess.Popen(cmd, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                creationflags=_NO_WINDOW | _LOW_PRIORITY, text=True, encoding='utf-8', errors='replace',
-                                **kw)
-        err_lines = []
-        threading.Thread(target=lambda: err_lines.extend(proc.stderr), daemon=True).start()
-        for line in proc.stdout:
-            if should_stop and should_stop():
-                proc.kill()
-                proc.wait()
-                raise InterruptedError('cancelled')
-            if line.startswith('out_time_us=') and duration and on_progress:
-                try:
-                    on_progress(min(1.0, int(line.split('=', 1)[1]) / 1e6 / duration))
-                except ValueError:
-                    pass
-        proc.wait()
-        if proc.returncode != 0 or not os.path.exists(tmp_out):
-            raise RuntimeError(''.join(err_lines[-5:]).strip() or f'ffmpeg 退出码 {proc.returncode}')
+        enc_args, used_hw = _encoder_args(ffprobe, abs_video, fps, ffmpeg=ffmpeg, hw_encode=hw_encode)
+        try:
+            _run_burn_once(ffmpeg, abs_video, maps, fps, enc_args, work, tmp_out, duration, on_progress, should_stop)
+        except RuntimeError:
+            if not used_hw:
+                raise
+            try:
+                os.remove(tmp_out)
+            except OSError:
+                pass
+            sw_args, _ = _encoder_args(ffprobe, abs_video, fps, ffmpeg=ffmpeg, hw_encode=False)
+            _run_burn_once(ffmpeg, abs_video, maps, fps, sw_args, work, tmp_out, duration, on_progress, should_stop)
         shutil.move(tmp_out, out_path)
     finally:
         shutil.rmtree(work, ignore_errors=True)

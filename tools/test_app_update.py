@@ -39,6 +39,7 @@ def release(body=NOTES, version='9.9.9', digest='sha256:' + 'ab' * 32):
         return {'name': name, 'size': size, 'browser_download_url': f'https://example.invalid/{name}', 'digest': digest}
     return {'html_url': 'https://example.invalid/release', 'published_at': '2026-11-10T08:00:00Z', 'body': body,
             'assets': [asset(f'LinkDownloader-{version}-windows.zip', 200), asset(f'LinkDownloader-{version}-windows-setup.exe', 100),
+                       asset(f'LinkDownloader-{version}-macos-arm64.zip', 180), asset(f'LinkDownloader-{version}-macos-arm64.dmg', 120),
                        asset('LinkDownloader-2.1.1-android.apk', 50), asset('notes.txt', 1)]}
 
 
@@ -63,6 +64,28 @@ class ParseRelease(unittest.TestCase):
 
     def test_no_digest(self):
         self.assertEqual(app_update.parse_release(release(digest=None), 'windows', '1.0')['digest'], '')
+
+    def test_macos_prefers_dmg_and_uses_mac_repo(self):
+        rel = app_update.parse_release(release(), 'macos', '2.7.0')
+        self.assertIsNotNone(rel)
+        self.assertEqual(rel['version'], '9.9.9')
+        self.assertTrue(rel['name'].endswith('.dmg'))
+        self.assertIsNone(app_update.parse_release(release(), 'macos', '9.9.9'))
+        self.assertEqual(app_update.repo_for('macos'), app_update.MAC_REPO)
+        self.assertEqual(app_update.repo_for('windows'), app_update.REPO)
+
+    def test_macos_notes_filter(self):
+        body = ('## 更新内容\n### 新功能\n'
+                '- [macOS] 硬件编码\n'
+                '- [Windows] 安装包更新\n'
+                '- [电脑版] 通用桌面改进\n'
+                '- [安卓版] 手机功能\n')
+        mac_got = app_update.parse_notes(body, 'macos')
+        self.assertEqual(mac_got[0]['items'], ['硬件编码', '通用桌面改进'])
+        win_got = app_update.parse_notes(body, 'windows')
+        self.assertEqual(win_got[0]['items'], ['安装包更新', '通用桌面改进'])
+        and_got = app_update.parse_notes(body, 'android')
+        self.assertEqual(and_got[0]['items'], ['手机功能'])
 
 
 class ParseNotes(unittest.TestCase):
@@ -168,6 +191,32 @@ class DownloadInstaller(unittest.TestCase):
             with self.assertRaises(InterruptedError):
                 app_update.download_installer(self.rel(hashlib.sha256(self.payload).hexdigest()), d, cancelled=lambda: True)
             self.assertEqual(os.listdir(d), [])
+
+    def test_404_check_returns_none(self):
+        class H404(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H404)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            orig = app_update.urllib.request.Request
+            url = f'http://127.0.0.1:{srv.server_port}/releases/latest'
+
+            def fake_req(_u, headers=None):
+                return orig(url, headers=headers or {})
+
+            app_update.urllib.request.Request = fake_req
+            try:
+                self.assertIsNone(app_update.check('macos', '2.7.0'))
+            finally:
+                app_update.urllib.request.Request = orig
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
     def test_only_setup_exe(self):
         with tempfile.TemporaryDirectory() as d:

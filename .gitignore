@@ -39,7 +39,9 @@ local.properties
 /pan/bin/
 *.apk
 *.aab
+*.dmg
 *.zip
+/vendor/
 *.exe
 *.dll
 *.bak

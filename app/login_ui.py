@@ -6,6 +6,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QLabel
 
 from . import browser, site_login, ui
+from .platform_utils import IS_MAC
 
 
 class _Signals(QObject):
@@ -26,9 +27,9 @@ class LoginDialog(ui.Dialog):
         name = browser.find_browser()[1] or '浏览器'
         super().__init__(host, f'登录 {site.name}', width=500)
         self.site = site
+        close_hint = '关掉那个窗口（⌘W / 点红叉），或回到这里点「完成」' if IS_MAC else f'关掉那个 {name} 窗口，或者回到这里点「完成」'
         self.set_text(f'已经在 {name} 窗口里打开 {site.name} 的登录页。\n'
-                      f'在那个窗口里正常登录。登录好以后，关掉那个 {name} 窗口，或者回到这里点「完成」，'
-                      '软件会读取登录信息并加密保存。')
+                      f'在那个窗口里正常登录。登录好以后，{close_hint}，软件会读取登录信息并加密保存。')
         self.status = QLabel('正在打开浏览器…')
         self.status.setObjectName('dialogSub')
         self.status.setWordWrap(True)
@@ -86,7 +87,8 @@ class LoginDialog(ui.Dialog):
         if error:
             self.status.setText(f'浏览器没有打开：{error}')
             return
-        self.status.setText('等待登录…（登录好以后关掉浏览器窗口，或者点「完成」）')
+        self.status.setText('等待登录…（登录好以后关掉浏览器窗口，或者点「完成」）'
+                            if not IS_MAC else '等待登录…（登录好以后关闭浏览器窗口、⌘Q 或点「完成」）')
         self.done_btn.setEnabled(True)
         QTimer.singleShot(4000, self._timer.start)  # 浏览器刚启动时进程还在交接，等一下再开始看它在不在
 

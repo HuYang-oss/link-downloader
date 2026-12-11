@@ -14,8 +14,8 @@ from logging.handlers import RotatingFileHandler
 import shiboken6
 from PySide6.QtCore import QByteArray, QEvent, QPoint, QRectF, QSize, Qt, QTimer, QUrl, Signal, QObject
 from PySide6.QtGui import (
-    QAction, QActionGroup, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QKeySequence, QPainter,
-    QShortcut,
+    QAction, QActionGroup, QColor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QKeySequence,
+    QPainter, QPixmap, QShortcut,
 )
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu,
@@ -51,6 +51,7 @@ from .widgets import CoverDialog, CoverView, ElidedLabel, ThumbLoader, cover_url
 log = logging.getLogger('app')
 
 GITHUB_URL = 'https://github.com/MoyerZhang-Claude/link-downloader'
+MAC_GITHUB_URL = 'https://github.com/HuYang-oss/link-downloader'
 RETRY_PATH = os.path.join(DATA, 'retry_urls.json')     # 更新内核后重启：要自动重新解析的链接
 
 # 输入框下方的清晰度预设：(键, 名称, 取值, 说明)
@@ -113,6 +114,25 @@ def app_icon_path():
             if os.path.isfile(p):
                 return p
     return ''
+
+
+def _mac_tray_icon():
+    """生成 macOS 单色模板菜单栏图标（自动适配浅色 / 深色菜单栏）。"""
+    pm = QPixmap(36, 36)
+    pm.setDevicePixelRatio(2)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    t_size = 18 / 0.80
+    p.translate(9 - 0.5 * t_size, 9 - 0.44 * t_size)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(0, 0, 0))
+    for path in ui.spark_paths(t_size, None):
+        p.drawPath(path)
+    p.end()
+    ic = QIcon(pm)
+    ic.setIsMask(True)
+    return ic
 
 
 # ---------------------------------------------------------------- 小工具
@@ -600,7 +620,7 @@ class ParseRow(QWidget):
 
 
 class _NavFilter(QObject):
-    """鼠标侧键：后退 / 前进（在主窗口里，没有弹出菜单、对话框的时候）"""
+    """鼠标侧键：后退 / 前进；macOS 激活唤醒、FileOpen 与 Cmd+Q / Dock 退出拦截。"""
 
     def __init__(self, win):
         super().__init__(win)
@@ -610,6 +630,20 @@ class _NavFilter(QObject):
         if (IS_MAC and ev.type() == QEvent.ApplicationActivate and getattr(self.win, '_shown_once', False)
                 and (not self.win.isVisible() or self.win.isMinimized())):
             QTimer.singleShot(0, self.win._show_from_tray)
+        if IS_MAC and ev.type() == QEvent.FileOpen:
+            path = ev.file() if hasattr(ev, 'file') else ''
+            url = ev.url().toString() if hasattr(ev, 'url') and ev.url().isValid() else ''
+            if path and path.lower().endswith('.torrent'):
+                self.win._open_external(('torrent', path))
+                return True
+            if url and url.lower().startswith('magnet:'):
+                self.win._open_external(('magnet', url))
+                return True
+        if IS_MAC and ev.type() == QEvent.Close and obj is QApplication.instance():
+            if not self.win._handle_app_quit():
+                ev.ignore()
+                return True
+            return False
         if (ev.type() == QEvent.MouseButtonPress and ev.button() in (Qt.BackButton, Qt.ForwardButton)
                 and isinstance(obj, QWidget) and obj.window() is self.win
                 and QApplication.activePopupWidget() is None and QApplication.activeModalWidget() is None):
@@ -719,6 +753,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self._restart_pending = False
         self._force_quit = False         # 退出时不再问「还有任务没下完」（安装新版本前已经问过了）
         self._app_rel = None             # 查到的软件新版本（app_update.parse_release 的结果）
+        self._pending_open_items = []    # 启动阶段收到的 .torrent / magnet: 打开请求
         self.settings = Settings.load()
         ui.set_tips(self.settings.show_tips)
         self.bridge = Bridge()
@@ -876,10 +911,15 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         QShortcut(QKeySequence('Ctrl+,'), self, activated=self._open_settings)
         QShortcut(QKeySequence('Alt+Left'), self, activated=lambda: self.nav_step(-1))
         QShortcut(QKeySequence('Alt+Right'), self, activated=lambda: self.nav_step(1))
+        if IS_MAC:
+            QShortcut(QKeySequence('Ctrl+['), self, activated=lambda: self.nav_step(-1))
+            QShortcut(QKeySequence('Ctrl+]'), self, activated=lambda: self.nav_step(1))
         self._nav_filter = _NavFilter(self)
         QApplication.instance().installEventFilter(self._nav_filter)
         QShortcut(QKeySequence('Ctrl+L'), self, activated=self._new_parse)
         QShortcut(QKeySequence('Ctrl+K'), self, activated=self._open_search)
+        if IS_MAC:
+            self._setup_mac_menu()
         self._set_collapsed(self.settings.sidebar_collapsed)
         self._update_parse_mode()
         self._refresh_sidebar()
@@ -924,7 +964,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self.nav_new.clicked.connect(self._new_parse)
         self.nav_search = NavItem('搜索', 'search')       # 和 Claude 一样放在「新建」下面
         self.nav_search.setCheckable(False)
-        self.nav_search.setToolTip('搜索下载记录和分区（Ctrl+K）')
+        self.nav_search.setToolTip('搜索下载记录和分区（⌘K）' if IS_MAC else '搜索下载记录和分区（Ctrl+K）')
         self.nav_search.clicked.connect(self._open_search)
         self.nav_tasks = NavItem('下载', 'download')
         self.nav_tasks.clicked.connect(lambda: self._go('tasks'))
@@ -3212,7 +3252,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self.tray = None
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
-        self.tray = QSystemTrayIcon(QIcon(app_icon_path()) if app_icon_path() else self.windowIcon(), self)
+        tray_icon = _mac_tray_icon() if IS_MAC else (QIcon(app_icon_path()) if app_icon_path() else self.windowIcon())
+        self.tray = QSystemTrayIcon(tray_icon, self)
         self.tray.setToolTip(APP_NAME)
         menu = QMenu(self)
         show = QAction('显示主窗口', self)
@@ -3236,6 +3277,44 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def _setup_mac_menu(self):
+        mb = self.menuBar()
+        app_menu = mb.addMenu(APP_NAME)
+        pref_act = QAction('偏好设置…', self)
+        pref_act.setMenuRole(QAction.PreferencesRole)
+        pref_act.triggered.connect(lambda: self._open_settings())
+        app_menu.addAction(pref_act)
+        quit_act = QAction(f'退出 {APP_NAME}', self)
+        quit_act.setMenuRole(QAction.QuitRole)
+        quit_act.setShortcut(QKeySequence('Ctrl+Q'))
+        quit_act.triggered.connect(self._quit)
+        app_menu.addAction(quit_act)
+
+        win_menu = mb.addMenu('窗口')
+        act_new = QAction('解析新链接', self)
+        act_new.setShortcut(QKeySequence('Ctrl+L'))
+        act_new.triggered.connect(self._new_parse)
+        act_search = QAction('搜索', self)
+        act_search.setShortcut(QKeySequence('Ctrl+K'))
+        act_search.triggered.connect(self._open_search)
+        act_show = QAction('显示主窗口', self)
+        act_show.triggered.connect(self._show_from_tray)
+        win_menu.addAction(act_new)
+        win_menu.addAction(act_search)
+        win_menu.addSeparator()
+        win_menu.addAction(act_show)
+
+    def _handle_app_quit(self):
+        """响应 macOS Dock 退出或 Cmd+Q：确保真正退出而不被 close_to_tray 隐藏到托盘。"""
+        if getattr(self, '_in_app_quit', False):
+            return True
+        self._in_app_quit = True
+        try:
+            self._really_quit = True
+            return self.close()
+        finally:
+            self._in_app_quit = False
+
     def _quit(self):
         self._really_quit = True
         self.close()
@@ -3252,16 +3331,35 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             return
         self._notify_submitted(res)
 
-    def _apply_hotkey(self, silent=False):
-        if IS_MAC:
-            self.hotkey.unregister()
+    def _open_external(self, item):
+        self._show_from_tray()
+        self._go('parse')
+        if not self.pan.alive:
+            if item not in self._pending_open_items:
+                self._pending_open_items.append(item)
+            self.notify('正在启动组件，稍后自动打开…')
             return
+        kind, val = item
+        if kind == 'torrent':
+            self._submit_torrent_files([val])
+        else:
+            res = self._submit_text(val)
+            if res:
+                self._notify_submitted(res)
+
+    def _consume_pending_opens(self):
+        items = list(getattr(self, '_pending_open_items', ()))
+        self._pending_open_items.clear()
+        for item in items:
+            self._open_external(item)
+
+    def _apply_hotkey(self, silent=False):
         seq = (self.settings.hotkey or '').strip()
         if not seq:
             self.hotkey.unregister()
             return
         if not self.hotkey.register(seq):
-            msg = f'全局快捷键 {seq} 注册失败（可能被其它程序占用），可在设置里换一个'
+            msg = f'全局快捷键 {seq} 注册失败（可能被其它程序占用或格式不支持），可在设置里换一个'
             self._append_log('warning', msg)
             if not silent:
                 self.notify(msg, 'error')
@@ -3351,10 +3449,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                 if getattr(sys, 'frozen', False):
                     core_update.update_frozen(channel=channel)
                 else:
-                    cmd = [sys.executable.replace('pythonw.exe', 'python.exe'), '-m', 'pip', 'install', '-U',
-                           '--disable-pip-version-check', *(['--pre'] if channel == 'nightly' else []),
-                           'yt-dlp[default,curl-cffi]']
-                    r = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=600,
+                    exe, args = core_update.source_update_command(channel)
+                    r = subprocess.run([exe, *args], capture_output=True, text=True, errors='replace', timeout=600,
                                        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
                     if r.returncode != 0:
                         raise RuntimeError((r.stdout + r.stderr)[-400:])
@@ -3437,7 +3533,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             if clean:
                 update_ui.clean_downloads()
             try:
-                rel = app_update.check('windows', proxy=proxy)
+                rel = app_update.check('macos' if IS_MAC else 'windows', proxy=proxy)
             except Exception as e:  # noqa: BLE001
                 self.bridge.log.emit('info', f'检查软件新版本失败：{e}')
                 return
@@ -3898,7 +3994,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             if not self.settings.tray_hint_shown:
                 self.settings.tray_hint_shown = True
                 self._save_settings()
-                shortcut_tip = '托盘菜单或 Dock 图标' if IS_MAC else (self.settings.hotkey or '托盘菜单')
+                shortcut_tip = (self.settings.hotkey or ('托盘菜单或 Dock 图标' if IS_MAC else '托盘菜单'))
                 self._tray_message(APP_NAME, '软件已缩小到托盘，下载会继续进行。\n'
                                              f'通过 {shortcut_tip} 可以随时唤回或解析剪贴板里的链接；'
                                              '右键托盘图标选「退出」才会真正退出。')
@@ -3911,6 +4007,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             for t in active:
                 t._stop = 'pause'
         elif active or n_pan:
+            if IS_MAC and (not self.isVisible() or self.isMinimized()):
+                self._show_from_tray()
             what = '重启' if self._restart_pending else '退出'
             if not ui.confirm(self, f'还有 {len(active) + n_pan} 个任务没下完，确定{what}吗？',
                               '已下载的部分会保留：视频下次下载同一清晰度时自动续传，网盘文件下次打开软件自动继续。',
@@ -3928,7 +4026,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                 sys.modules['app.browser'].shutdown()
             except Exception as e:  # noqa: BLE001
                 log.warning('关闭内置浏览器失败: %s', e)
-        self.hotkey.unregister()
+        self.hotkey.cleanup()
         proc_job.terminate_all()
         if self.tray:
             self.tray.hide()

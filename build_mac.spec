@@ -37,6 +37,12 @@ excludes = [
 ]
 
 binaries = [('pan/bin/pan-engine', '.')]
+_ff_src = os.environ.get('BUNDLE_FFMPEG_DIR', '').strip() or os.path.join('vendor', 'ffmpeg-mac')
+if _ff_src and os.path.isdir(_ff_src):
+    for _bin in ('ffmpeg', 'ffprobe'):
+        _p = os.path.join(_ff_src, _bin)
+        if os.path.isfile(_p):
+            binaries.append((_p, 'ffmpeg'))
 
 a = Analysis(
     ['main.py'],
@@ -80,5 +86,21 @@ app = BUNDLE(
         'CFBundleVersion': APP_VERSION,
         'NSHighResolutionCapable': True,
         'LSMinimumSystemVersion': '13.0',
+        'CFBundleDocumentTypes': [
+            {
+                'CFBundleTypeName': 'BitTorrent Torrent File',
+                'CFBundleTypeRole': 'Viewer',
+                'LSHandlerRank': 'Alternate',
+                'LSItemContentTypes': ['org.bittorrent.torrent'],
+                'CFBundleTypeExtensions': ['torrent'],
+            },
+        ],
+        'CFBundleURLTypes': [
+            {
+                'CFBundleURLName': 'Magnet Link',
+                'CFBundleURLSchemes': ['magnet'],
+                'LSHandlerRank': 'Alternate',
+            },
+        ],
     },
 )

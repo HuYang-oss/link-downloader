@@ -16,6 +16,7 @@
 """
 import hashlib
 import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -432,6 +433,26 @@ def update_frozen(progress=None, channel='stable'):
     if progress:
         progress(1.0)
     return old, new, True
+
+
+def source_update_command(channel='stable'):
+    """源码运行模式下更新 yt-dlp 的命令：(可执行文件, 参数列表)。
+
+    优先使用当前环境自带的 pip；若使用 uv 创建的精简虚拟环境没有安装 pip，自动回退到系统里的 `uv pip install`。
+    """
+    try:
+        from .platform_utils import ensure_macos_path
+        ensure_macos_path()
+    except ImportError:
+        pass
+    py = sys.executable.replace('pythonw.exe', 'python.exe')
+    pre = ['--pre'] if channel == 'nightly' else []
+    if importlib.util.find_spec('pip') is not None:
+        return py, ['-m', 'pip', 'install', '-U', '--disable-pip-version-check', *pre, 'yt-dlp[default,curl-cffi]']
+    uv = shutil.which('uv')
+    if uv:
+        return uv, ['pip', 'install', '--python', py, '-U', *pre, 'yt-dlp[default,curl-cffi]']
+    raise RuntimeError('当前 Python 环境缺少 pip 且未找到 uv，请先安装 uv 或重建带 pip 的虚拟环境（uv venv --seed）')
 
 
 def reset_frozen():

@@ -22,10 +22,10 @@ _backend = None             # (加密函数, 解密函数)：bytes -> bytes
 _lock = threading.Lock()
 _mac_key_lock = threading.Lock()
 _mac_key_bytes = None
-_mac_key_failed = False
 
 _KEYCHAIN_SERVICE = 'com.linkdownloader.mac.masterkey'
 _KEYCHAIN_ACCOUNT = 'default'
+_KEYCHAIN_NOT_FOUND = 44  # macOS security(1): errSecItemNotFound
 _log = logging.getLogger(__name__)
 
 
@@ -34,48 +34,45 @@ def _read_keychain_hex():
         ['/usr/bin/security', 'find-generic-password', '-s', _KEYCHAIN_SERVICE, '-a', _KEYCHAIN_ACCOUNT, '-w'],
         capture_output=True, text=True, timeout=10,
     )
-    if r.returncode != 0:
+    if r.returncode == _KEYCHAIN_NOT_FOUND:
         return None
+    if r.returncode != 0:
+        raise OSError(f'读取 macOS 钥匙串失败 (code={r.returncode}): {(r.stderr or "").strip()}')
     s = (r.stdout or '').strip()
     if len(s) == 64:
         try:
             bytes.fromhex(s)
             return s
         except ValueError:
-            return None
-    return None
+            pass
+    raise ValueError('macOS 钥匙串中的主密钥格式损坏')
 
 
 def _write_keychain_hex(hex_key):
-    cmd = f'add-generic-password -U -s "{_KEYCHAIN_SERVICE}" -a "{_KEYCHAIN_ACCOUNT}" -w "{hex_key}"\n'
+    cmd = f'add-generic-password -s "{_KEYCHAIN_SERVICE}" -a "{_KEYCHAIN_ACCOUNT}" -w "{hex_key}"\n'
     r = subprocess.run(['/usr/bin/security', '-i'], input=cmd, capture_output=True, text=True, timeout=10)
     if r.returncode != 0:
         raise OSError(f'写入 macOS 钥匙串失败: {(r.stderr or "").strip()}')
 
 
 def _get_mac_key():
-    global _mac_key_bytes, _mac_key_failed
+    global _mac_key_bytes
     if sys.platform != 'darwin':
         return None
     if _mac_key_bytes is not None:
         return _mac_key_bytes
-    if _mac_key_failed:
-        return None
     with _mac_key_lock:
         if _mac_key_bytes is not None:
             return _mac_key_bytes
-        if _mac_key_failed:
-            return None
         try:
             hx = _read_keychain_hex()
-            if not hx:
+            if hx is None:
                 hx = os.urandom(32).hex()
                 _write_keychain_hex(hx)
             _mac_key_bytes = bytes.fromhex(hx)
             return _mac_key_bytes
         except Exception as e:  # noqa: BLE001
-            _mac_key_failed = True
-            _log.warning('macOS 钥匙串不可用，登录凭据将回退为本地保存: %s', e)
+            _log.warning('macOS 钥匙串暂不可用，登录凭据将回退为本地保存: %s', e)
             return None
 
 

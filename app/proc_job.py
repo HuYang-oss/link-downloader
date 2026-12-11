@@ -1,6 +1,8 @@
 """子进程跟着软件一起退出（Windows Job Object；macOS/Unix Popen 跟踪 + atexit 清理）。"""
 import atexit
 import ctypes
+import os
+import signal
 import subprocess
 import sys
 import threading
@@ -37,25 +39,49 @@ class _ExtendedLimits(ctypes.Structure):
                 ('PeakProcessMemoryUsed', ctypes.c_size_t), ('PeakJobMemoryUsed', ctypes.c_size_t)]
 
 
+def _signal_proc(proc, sig):
+    if sys.platform != 'win32':
+        try:
+            pid = proc.pid
+            if os.getpgid(pid) == pid:
+                os.killpg(pid, sig)
+                return
+        except OSError:
+            pass
+    try:
+        if sig == signal.SIGTERM:
+            proc.terminate()
+        else:
+            proc.kill()
+    except OSError:
+        pass
+
+
+def terminate_proc(proc, timeout=1.5):
+    """结束单个受管子进程及其 POSIX 进程组。"""
+    if proc is None or proc.poll() is not None:
+        return
+    _signal_proc(proc, signal.SIGTERM)
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _signal_proc(proc, signal.SIGKILL)
+
+
 def terminate_all(timeout=1.5):
-    """结束尚未退出的受管子进程（macOS/Unix 退出前调用）。"""
+    """结束尚未退出的受管子进程及其进程组（macOS/Unix 退出前调用）。"""
     with _track_lock:
         procs = [p for p in list(_tracked) if p.poll() is None]
     for p in procs:
-        try:
-            p.terminate()
-        except OSError:
-            pass
+        _signal_proc(p, signal.SIGTERM)
     for p in procs:
         if p.poll() is not None:
             continue
         try:
             p.wait(timeout=max(0.1, timeout / max(1, len(procs))))
         except subprocess.TimeoutExpired:
-            try:
-                p.kill()
-            except OSError:
-                pass
+            _signal_proc(p, signal.SIGKILL)
 
 
 def install():
@@ -68,6 +94,11 @@ def install():
         original = subprocess.Popen.__init__
 
         def init(self, *args, **kwargs):
+            if (not getattr(_local, 'detached', 0)
+                    and 'start_new_session' not in kwargs
+                    and 'preexec_fn' not in kwargs
+                    and 'process_group' not in kwargs):
+                kwargs['start_new_session'] = True
             original(self, *args, **kwargs)
             if getattr(_local, 'detached', 0):
                 return

@@ -1,6 +1,7 @@
 """设置面板：盖在主窗口上的模态面板（像 Claude 应用的设置），左边分类、右边一行行的选项，改了立即生效。"""
 import datetime
 import os
+import re
 import sys
 import threading
 import weakref
@@ -18,7 +19,7 @@ from .config import (
     BROWSERS, CODEC_PREFERENCES, COOKIE_MODES, DATA, FILENAME_TEMPLATES, PENDING, ROOT, SUB_LANG_MODES,
     SUBFOLDER_MODES, has_legacy_data, import_legacy,
 )
-from .platform_utils import IS_MAC, open_path
+from .platform_utils import IS_MAC, open_path, reveal_in_file_manager
 from .ui import Combo, HLine, IconButton, NavItem, Segmented, Toggle
 
 PAGES = [('general', '常规', 'settings'), ('fonts', '字体', 'type'), ('download', '下载', 'download'), ('danmaku', '字幕与弹幕', 'subtitles'),
@@ -269,7 +270,8 @@ class SettingsPanel(ui.Overlay):
         seg = Segmented([('system', 'monitor', '跟随系统'), ('light', 'sun', '浅色'), ('dark', 'moon', '深色')],
                         self.s.theme)
         seg.changed.connect(self.win.apply_theme)
-        self._row(lay, '主题', '跟随 Windows 的浅色 / 深色设置，或固定一种', seg)
+        theme_tip = '跟随 macOS 的浅色 / 深色设置，或固定一种' if IS_MAC else '跟随 Windows 的浅色 / 深色设置，或固定一种'
+        self._row(lay, '主题', theme_tip, seg)
         self._row(lay, '深色时用纯黑（OLED）', '背景变成纯黑，OLED 屏上黑色部分不发光、更省电。已针对纯黑做了护眼处理：'
                   '文字不用纯白、滚动的内容放在深灰卡片上减少拖影、用细边框分层。看久了累眼可以关掉，用官方的深灰色',
                   self._toggle('dark_oled', on_change=self.win.apply_oled))
@@ -301,16 +303,15 @@ class SettingsPanel(ui.Overlay):
         self._section(lay, '后台与快捷键')
         self._row(lay, '关闭窗口时缩小到托盘', '下载在后台继续；右键托盘图标选「退出」才会真正退出', self._toggle('close_to_tray'))
         self.hotkey_edit = QLineEdit(self.s.hotkey)
-        self.hotkey_edit.setPlaceholderText('例如 Ctrl+Alt+D')
-        self.hotkey_edit.setFixedWidth(180)
+        self.hotkey_edit.setPlaceholderText('例如 Ctrl+Alt+D 或 Cmd+Shift+D' if IS_MAC else '例如 Ctrl+Alt+D')
+        self.hotkey_edit.setFixedWidth(210 if IS_MAC else 180)
         self.hotkey_edit.editingFinished.connect(self._set_hotkey)
-        if IS_MAC:
-            self.hotkey_edit.setEnabled(False)
-            self.hotkey_desc = self._row(lay, '全局快捷键', 'Windows 专属；macOS 可使用窗口内 Cmd+K / 菜单栏托盘解析剪贴板',
-                                         self.hotkey_edit)
-        else:
-            self.hotkey_desc = self._row(lay, '全局快捷键', '在任何地方复制视频链接后按下，软件会弹出来并开始解析；留空 = 不使用',
-                                         self.hotkey_edit)
+        hotkey_tip = (
+            '在任何地方复制链接后按下，软件会弹出来并开始解析（支持 Ctrl / Cmd / Option + 字母、数字或 F1~F12；留空 = 不使用）'
+            if IS_MAC else
+            '在任何地方复制视频链接后按下，软件会弹出来并开始解析；留空 = 不使用'
+        )
+        self.hotkey_desc = self._row(lay, '全局快捷键', hotkey_tip, self.hotkey_edit)
         self._row(lay, '剪贴板提示', '复制了新链接、切回本窗口时，在输入框上方提示是否解析',
                   self._toggle('auto_parse_clipboard'))
 
@@ -409,10 +410,14 @@ class SettingsPanel(ui.Overlay):
 
     def _set_hotkey(self):
         text = self.hotkey_edit.text().strip()
-        ok = not text or hotkey.parse(text) is not None
+        ok = not text or ((hotkey.parse_mac(text) if IS_MAC else hotkey.parse(text)) is not None)
         # 格式不对是错误，一直显示；平时的那句是说明
-        self.hotkey_desc.set_status('' if ok else '格式不对：需要 Ctrl / Alt / Win + 字母、数字或 F1~F12，例如 Ctrl+Alt+D',
-                                    error=not ok)
+        bad_msg = (
+            '格式不对：需要 Cmd / Option / Ctrl + 字母、数字或 F1~F12，例如 Ctrl+Alt+D'
+            if IS_MAC else
+            '格式不对：需要 Ctrl / Alt / Win + 字母、数字或 F1~F12，例如 Ctrl+Alt+D'
+        )
+        self.hotkey_desc.set_status('' if ok else bad_msg, error=not ok)
         if ok and text != self.s.hotkey:
             self.s.hotkey = text
             self.win.setting_changed('hotkey')
@@ -443,7 +448,8 @@ class SettingsPanel(ui.Overlay):
                   self._toggle('show_hdr'))
         self._row(lay, '同时保存封面', '下载视频时另存一张与视频同名的 JPG（也可以在输入框下方的「封面」开关切换）',
                   self._toggle('save_cover'))
-        self._row(lay, '把封面写进视频文件', '资源管理器缩略图、播放器里直接显示封面', self._toggle('embed_cover'))
+        embed_tip = '访达（Finder）缩略图、播放器里直接显示封面' if IS_MAC else '资源管理器缩略图、播放器里直接显示封面'
+        self._row(lay, '把封面写进视频文件', embed_tip, self._toggle('embed_cover'))
         self._section(lay, '网盘下载')
         self.pan_spins = {}
         self._row(lay, '同时下载的文件数', '网盘分享里的文件同时下载几个', self._pan_spin('maxConcurrent', 1, 20))
@@ -510,6 +516,9 @@ class SettingsPanel(ui.Overlay):
         self._row(lay, '弹幕版帧率', '', fps)
         self._row(lay, '4K 视频的弹幕版最高 60 帧', '4K 120 帧要用软件逐帧编码，非常慢；生成的文件（H.264 Level 6）很多手机、电视也硬件解码不了。'
                   '关闭后 4K 视频也按上面选的帧率生成', self._toggle('danmaku_4k_60'))
+        if IS_MAC:
+            self._row(lay, '硬件加速编码（VideoToolbox）', '使用 Apple 媒体引擎编码弹幕版，速度更快、机身更凉；若失败会自动回退软件编码',
+                      self._toggle('danmaku_hw_encode'))
         self._row(lay, '生成弹幕版后保留原视频', '默认只留流畅的弹幕版，省空间；打开后同时保留原视频和外挂弹幕文件',
                   self._toggle('keep_original'))
         self._section(lay, '字幕')
@@ -586,7 +595,9 @@ class SettingsPanel(ui.Overlay):
             self.s.cookie_browser = self.browser.currentText()
             self.win.setting_changed('cookie_browser')
         self.browser.currentIndexChanged.connect(set_browser)
-        self._row(lay, '从哪个浏览器读取', '新版 Chrome / Edge 的 cookies 读不出来，推荐 Firefox', self.browser, tip=False)
+        browser_tip = ('读取 Safari 需要授予系统「完全磁盘访问权限」；新版 Chrome / Edge 请优先使用上方「网站登录」'
+                       if IS_MAC else '新版 Chrome / Edge 的 cookies 读不出来，推荐 Firefox')
+        self._row(lay, '从哪个浏览器读取', browser_tip, self.browser, tip=False)
         fbox = QHBoxLayout()
         fbox.setSpacing(6)
         self.cookie_file = QLineEdit(self.s.cookie_file)
@@ -709,7 +720,8 @@ class SettingsPanel(ui.Overlay):
                     box.addWidget(_btn('退出登录', lambda p=prov: self._pan_logout(p), 'danger'))
                 else:
                     desc.set_tip(a.get('note') or '')
-                    desc.set_status('未登录。登录信息加密保存在本机（只有当前 Windows 用户能解开）')
+                    key_desc = '由 macOS 钥匙串保护' if IS_MAC else '只有当前 Windows 用户能解开'
+                    desc.set_status(f'未登录。登录信息加密保存在本机（{key_desc}）')
                     box.addWidget(_btn('扫码登录', lambda p=prov: self._pan_login(p), 'primary'))
                 desc.show()
         eng.call('accounts', None, done)
@@ -736,7 +748,8 @@ class SettingsPanel(ui.Overlay):
             box.addWidget(_btn('退出登录', self.win.tg_logout, 'danger'))
         else:
             desc.set_tip('解析 Telegram 频道、群组里的视频和音频要先登录（公开频道也要）。可以扫码，也可以用手机号 + 验证码')
-            desc.set_status('未登录。登录信息加密保存在本机（只有当前 Windows 用户能解开）' +
+            key_desc = '由 macOS 钥匙串保护' if IS_MAC else '只有当前 Windows 用户能解开'
+            desc.set_status(f'未登录。登录信息加密保存在本机（{key_desc}）' +
                             ('' if st.get('hasApi', True) else '；这个版本需要先填 API 凭据（登录窗口里有说明）'))
             box.addWidget(_btn('登录', lambda: self.win.tg_login(), 'primary'))
         desc.show()
@@ -850,12 +863,17 @@ class SettingsPanel(ui.Overlay):
             threading.Thread(target=work, daemon=True).start()
             return
         self.update_btn.setText('更新中…')
+        try:
+            exe, args = core_update.source_update_command(self.s.core_channel)
+        except Exception as e:  # noqa: BLE001
+            self.update_btn.setEnabled(True)
+            self.update_btn.setText('检查并更新')
+            self.core_desc.setText(f'更新失败：{e}')
+            return
         self._proc = QProcess(self)
         self._proc.setProcessChannelMode(QProcess.MergedChannels)
         self._proc.finished.connect(self._update_done)
-        self._proc.start(sys.executable.replace('pythonw.exe', 'python.exe'),
-                         ['-m', 'pip', 'install', '-U', '--disable-pip-version-check',
-                          *(['--pre'] if self.s.core_channel == 'nightly' else []), 'yt-dlp[default,curl-cffi]'])
+        self._proc.start(exe, args)
 
     def _update_done(self, code, _status):
         out = bytes(self._proc.readAll()).decode('utf-8', 'replace')
@@ -864,11 +882,23 @@ class SettingsPanel(ui.Overlay):
         if code == 0:
             ver = next((line.split('yt-dlp-')[-1].split()[0] for line in out.splitlines()
                         if 'Successfully installed' in line and 'yt-dlp-' in line), None)
-            msg = f'已更新到 yt-dlp {ver}，重启软件后生效。' if ver else '内核已是最新版本。'
-            self.core_desc.setText(msg)
+            if not ver:
+                m = re.search(r'(?:^|\s)[+~]\s*yt[-_]dlp==([^\s]+)', out, re.M | re.I)
+                if not m:
+                    m = re.search(r'\byt[-_]dlp==([^\s]+)', out, re.I)
+                if m:
+                    ver = m.group(1)
             if ver:
+                msg = f'已更新到 yt-dlp {ver}，重启软件后生效。'
+                self.core_desc.setText(msg)
                 self.win.notice.show_notice(f'解析内核已更新到 {ver}，重启后生效', '立即重启', self.win._restart)
                 self.win._place_toast()
+            elif 'Installed ' in out or 'Updated ' in out:
+                self.core_desc.setText('解析内核已更新，重启软件后生效。')
+                self.win.notice.show_notice('解析内核已更新，重启后生效', '立即重启', self.win._restart)
+                self.win._place_toast()
+            else:
+                self.core_desc.setText('内核已是最新版本。')
         else:
             self.core_desc.setText('更新失败：' + (out.strip().splitlines() or ['未知错误'])[-1][:200])
 
@@ -941,7 +971,8 @@ class SettingsPanel(ui.Overlay):
         self._section(lay, '上传')
         self._row(lay, '怎么上传', '打开输入框下方的「云盘」开关，之后的下载完成后会自动上传；\n'
                   '已经下好的视频、网盘文件，右键选「上传到谷歌云盘」。进度显示在对应的下载任务上。')
-        self._row(lay, '上传后保留本地文件', '关闭后，上传成功的文件会移到回收站（可以从回收站恢复）',
+        trash_name = '废纸篓' if IS_MAC else '回收站'
+        self._row(lay, '上传后保留本地文件', f'关闭后，上传成功的文件会移到{trash_name}（可以从{trash_name}恢复）',
                   self._toggle('cloud_keep_local'), tip=False)
         self._row(lay, '云盘里的位置', '链接解析下载器 / 视频分区 / 平台 / 年-月\n'
                   '链接解析下载器 / 网盘分区 / 网盘名 / 年-月\n认不出来源平台的网站放在「其他网站」',
@@ -1046,7 +1077,7 @@ class SettingsPanel(ui.Overlay):
         self._section(lay, '软件更新')
         self.app_check_btn = _btn('检查更新', self._check_app)
         self.app_update_row = self._row(lay, f'当前版本 {APP_VERSION}',
-                                        ('新版本发布在上游 GitHub 发布页，可查看更新说明；macOS 版请从源码或本地构建升级。'
+                                        ('新版本发布在 macOS 移植版 GitHub 发布页，可下载 .dmg / .zip 升级或从源码构建；设置与历史记录会保留'
                                          if IS_MAC else
                                          '新版本发布在 GitHub。用安装包装的可以在软件里直接下载并安装；'
                                          '便携版下载新的压缩包解压覆盖。设置和历史记录都会保留'),
@@ -1061,9 +1092,16 @@ class SettingsPanel(ui.Overlay):
         lay.addSpacing(18)
         h = QHBoxLayout()
         h.setSpacing(8)
-        from .gui import GITHUB_URL
-        h.addWidget(_btn('GitHub 项目主页', lambda: QDesktopServices.openUrl(QUrl(GITHUB_URL)), 'primary'))
-        h.addWidget(_btn('打开程序文件夹', lambda: open_path(ROOT)))
+        from .gui import GITHUB_URL, MAC_GITHUB_URL
+        if IS_MAC:
+            h.addWidget(_btn('macOS 移植版主页', lambda: QDesktopServices.openUrl(QUrl(MAC_GITHUB_URL)), 'primary'))
+            h.addWidget(_btn('上游原项目主页', lambda: QDesktopServices.openUrl(QUrl(GITHUB_URL))))
+            h.addWidget(_btn('在访达中显示应用' if getattr(sys, 'frozen', False) else '打开程序文件夹',
+                             lambda: reveal_in_file_manager(os.path.abspath(os.path.join(ROOT, '..', '..')))
+                             if getattr(sys, 'frozen', False) else open_path(ROOT)))
+        else:
+            h.addWidget(_btn('GitHub 项目主页', lambda: QDesktopServices.openUrl(QUrl(GITHUB_URL)), 'primary'))
+            h.addWidget(_btn('打开程序文件夹', lambda: open_path(ROOT)))
         h.addStretch(1)
         lay.addLayout(h)
 
@@ -1080,7 +1118,7 @@ class SettingsPanel(ui.Overlay):
 
         def work():
             try:
-                self._sig.app_done.emit(app_update.check('windows', proxy=proxy), '')
+                self._sig.app_done.emit(app_update.check('macos' if IS_MAC else 'windows', proxy=proxy), '')
             except Exception as e:  # noqa: BLE001
                 self._sig.app_done.emit(None, str(e))
         threading.Thread(target=work, daemon=True).start()

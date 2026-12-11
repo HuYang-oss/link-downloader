@@ -75,10 +75,10 @@ class SingleInstance:
         import fcntl
         from .config import DATA
         os.makedirs(DATA, exist_ok=True)
-        lock_file = os.path.join(DATA, '.instance.lock')
-        # macOS AF_UNIX 路径最长 104 字节，统一放在 /tmp 短路径下
         digest = hashlib.sha1(name.encode('utf-8')).hexdigest()[:12]
-        self._sock_path = f'/tmp/linkdownloader-{digest}.sock'
+        lock_file = os.path.join(DATA, f'.instance-{digest}.lock')
+        # macOS AF_UNIX 路径最长 104 字节，按 UID 分隔放在 /tmp 短路径下，并限制为仅当前用户可读写
+        self._sock_path = f'/tmp/linkdownloader-{os.getuid()}-{digest}.sock'
         self._lock_fd = open(lock_file, 'a+', encoding='utf-8')
         try:
             fcntl.flock(self._lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -95,7 +95,15 @@ class SingleInstance:
             pass
         try:
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            srv.bind(self._sock_path)
+            old_umask = os.umask(0o177)
+            try:
+                srv.bind(self._sock_path)
+            finally:
+                os.umask(old_umask)
+            try:
+                os.chmod(self._sock_path, 0o600)
+            except OSError:
+                pass
             srv.listen(4)
             srv.settimeout(0.5)
             self._sock = srv

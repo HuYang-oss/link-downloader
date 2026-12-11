@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 from . import bilibili, collection, core_update, danmaku, runtime_update, secure_store
 from .config import DATA, FILENAME_TEMPLATES, ROOT, ffmpeg_dir
-from .platform_utils import exe_name
+from .platform_utils import IS_MAC, exe_name
 
 # yt-dlp 首次导入较慢（冷启动可达数秒），延迟到第一次使用或后台预加载时再导入，让窗口先显示出来
 _yt = None
@@ -106,7 +106,9 @@ _ERROR_HINTS = [
     (r'HTTP Error 429|Too Many Requests', '请求过于频繁 (429)，请稍后再试'),
     (r'timed out|Timeout|Connection|getaddrinfo|Network|SSL|EOF occurred|ProxyError|Unable to download',
      '网络连接失败：请检查网络或代理设置'),
-    (r'ffmpeg|ffprobe', 'ffmpeg 处理失败（请确认程序目录下的 ffmpeg 文件夹完整）'),
+    (r'ffmpeg|ffprobe',
+     'ffmpeg 处理失败（请确认已通过 brew install ffmpeg 安装，或程序目录下的 ffmpeg 完整）'
+     if IS_MAC else 'ffmpeg 处理失败（请确认程序目录下的 ffmpeg 文件夹完整）'),
     (r'No space left|磁盘', '磁盘空间不足'),
 ]
 
@@ -1668,7 +1670,8 @@ class DownloadManager:
             dur = (task.section[1] - task.section[0]) if task.section else task.video.info.get('duration')
             danmaku.burn(ff, task.filepath, base + '.danmaku.ass', out, fps=fps,
                          duration=dur, on_progress=progress,
-                         should_stop=lambda: bool(task._stop))
+                         should_stop=lambda: bool(task._stop),
+                         hw_encode=(IS_MAC and getattr(s, 'danmaku_hw_encode', True)))
             task.burned_path = out
             task.extras.append('burned')
             self.log('info', f'[任务{task.id}] 已生成弹幕版（{fps}帧，用时 {time.monotonic() - t0:.0f} 秒）→ '

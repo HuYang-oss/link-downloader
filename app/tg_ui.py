@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import icons, theme, ui
+from .platform_utils import IS_MAC
 from .history import PAN
 from .pan import fmt_bytes
 from .tg import (  # noqa: F401  （is_tg_url 等给 gui.py 用）
@@ -941,7 +942,8 @@ class TgLoginDialog(QDialog):
         self.stack.addWidget(self._api_page())
         self.status = _label('', 'meta', wrap=True)
         v.addWidget(self.status)
-        note = _label('登录信息加密保存在本机（只有当前 Windows 用户能解开），只用来读取你打开的频道和下载里面的文件，'
+        key_desc = '由 macOS 钥匙串保护' if IS_MAC else '只有当前 Windows 用户能解开'
+        note = _label(f'登录信息加密保存在本机（{key_desc}），只用来读取你打开的频道和下载里面的文件，'
                       '不会发消息、不会改动你的账号。在 Telegram 的「设备」里可以看到并随时退出这次登录。', 'hint', wrap=True)
         v.addWidget(note)
         btns = QHBoxLayout()

@@ -12,6 +12,7 @@
 3. 连接时不带 Origin、不经过任何代理。
 4. 用完立即关闭浏览器；浏览器进程在软件的 Job 里（proc_job.py），软件怎么退出它都会被结束。
 """
+import ctypes
 import json
 import os
 import signal
@@ -261,11 +262,8 @@ class Browser:
                 subprocess.run(['taskkill', '/F', '/T', '/PID', str(self.proc.pid)], capture_output=True,
                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             else:
-                self.proc.terminate()
-                try:
-                    self.proc.wait(timeout=1.5)
-                except subprocess.TimeoutExpired:
-                    self.proc.kill()
+                from . import proc_job
+                proc_job.terminate_proc(self.proc, timeout=1.5)
         try:
             os.remove(_PORT_FILE)
         except OSError:
@@ -278,6 +276,91 @@ class Browser:
 # 这样打开的浏览器会锁住自己的 Cookie 数据库，开着的时候读不了：等用户登录好、关掉窗口（或者点「完成」由软件替他关），
 # 再像平时刷新登录那样在后台无界面地启动一下、通过调试端口读出 Cookie（那时没有网页要打开，不影响登录）。
 _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+_plain_saw_window = False
+_plain_opened_at = 0.0
+_cg_api = None
+
+
+def _load_cg():
+    global _cg_api
+    if _cg_api is not None:
+        return _cg_api
+    try:
+        cg = ctypes.CDLL('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics')
+        cf = ctypes.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
+
+        class CGPoint(ctypes.Structure):
+            _fields_ = [('x', ctypes.c_double), ('y', ctypes.c_double)]
+
+        class CGSize(ctypes.Structure):
+            _fields_ = [('width', ctypes.c_double), ('height', ctypes.c_double)]
+
+        class CGRect(ctypes.Structure):
+            _fields_ = [('origin', CGPoint), ('size', CGSize)]
+
+        cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        cg.CGWindowListCopyWindowInfo.restype = ctypes.c_void_p
+        cg.CGRectMakeWithDictionaryRepresentation.argtypes = [ctypes.c_void_p, ctypes.POINTER(CGRect)]
+        cg.CGRectMakeWithDictionaryRepresentation.restype = ctypes.c_bool
+        cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+        cf.CFArrayGetCount.restype = ctypes.c_long
+        cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+        cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+        cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+        cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        cf.CFNumberGetValue.restype = ctypes.c_bool
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        cf.CFRelease.restype = None
+
+        keys = (
+            ctypes.c_void_p.in_dll(cg, 'kCGWindowOwnerPID'),
+            ctypes.c_void_p.in_dll(cg, 'kCGWindowLayer'),
+            ctypes.c_void_p.in_dll(cg, 'kCGWindowBounds'),
+        )
+        _cg_api = (cg, cf, CGRect, keys)
+    except Exception:  # noqa: BLE001
+        _cg_api = False
+    return _cg_api
+
+
+def _mac_window_counts():
+    """返回 macOS 各进程处于普通窗口层 (layer == 0 且尺寸 >= 200x200) 的窗口计数；不可用返回 None。"""
+    api = _load_cg()
+    if not api:
+        return None
+    cg, cf, rect_cls, (k_pid, k_layer, k_bounds) = api
+    arr = cg.CGWindowListCopyWindowInfo(16, 0)  # kCGWindowListExcludeDesktopElements
+    if not arr:
+        return None
+    counts = {}
+    try:
+        n = cf.CFArrayGetCount(arr)
+        pid = ctypes.c_int64()
+        layer = ctypes.c_int32()
+        rect = rect_cls()
+        for i in range(n):
+            d = cf.CFArrayGetValueAtIndex(arr, i)
+            if not d:
+                continue
+            pv = cf.CFDictionaryGetValue(d, k_pid)
+            lv = cf.CFDictionaryGetValue(d, k_layer)
+            bv = cf.CFDictionaryGetValue(d, k_bounds)
+            if not (pv and lv and bv):
+                continue
+            if not (cf.CFNumberGetValue(pv, 4, ctypes.byref(pid))
+                    and cf.CFNumberGetValue(lv, 3, ctypes.byref(layer))):
+                continue
+            if layer.value != 0:
+                continue
+            if cg.CGRectMakeWithDictionaryRepresentation(bv, ctypes.byref(rect)):
+                if rect.size.width >= 200 and rect.size.height >= 200:
+                    counts[pid.value] = counts.get(pid.value, 0) + 1
+        return counts
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        cf.CFRelease(arr)
 
 
 def profile_processes():
@@ -316,6 +399,7 @@ def profile_processes():
 
 def open_plain(url):
     """用普通方式（没有调试端口、没有自动化标记）在软件自己的配置里打开一个浏览器窗口。"""
+    global _plain_saw_window, _plain_opened_at
     exe, _name = find_browser()
     if not exe:
         raise BrowserError('没有找到 Edge 或 Chrome 浏览器')
@@ -323,14 +407,29 @@ def open_plain(url):
     if profile_processes():
         close_plain()
     os.makedirs(PROFILE_DIR, exist_ok=True)
+    _plain_saw_window = False
+    _plain_opened_at = time.monotonic()
     subprocess.Popen([exe, f'--user-data-dir={PROFILE_DIR}', '--no-first-run', '--no-default-browser-check',
                       '--disable-background-mode', url],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def plain_open():
-    """登录用的浏览器窗口还开着吗。"""
-    return any(main for _pid, main in profile_processes())
+    """登录用的浏览器窗口还开着吗。macOS 上关掉最后一个窗口后 Chrome 主进程仍留在 Dock，需一并检查窗口是否存在。"""
+    global _plain_saw_window
+    pids = [pid for pid, main in profile_processes() if main]
+    if not pids:
+        return False
+    if sys.platform == 'darwin':
+        counts = _mac_window_counts()
+        if counts is not None:
+            has_win = any(counts.get(pid, 0) > 0 for pid in pids)
+            if has_win:
+                _plain_saw_window = True
+                return True
+            if _plain_saw_window or time.monotonic() - _plain_opened_at > 15:
+                return False
+    return True
 
 
 def close_plain(timeout=10):

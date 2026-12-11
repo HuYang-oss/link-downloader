@@ -21,6 +21,7 @@ import json
 import os
 import random
 import re
+import sys
 import threading
 import time
 import urllib.parse
@@ -962,7 +963,7 @@ def write_xlsx(result, path):
         attrs = ' outlineLevel="1"' if level else ''
         sheet.append(f'<row r="{n}"{attrs}>' + ''.join(cells) + '</row>')
     sheet.append(f'</sheetData><autoFilter ref="A1:{_col(len(cols) - 1)}{len(rows) + 1}"/></worksheet>')
-    _xlsx_font = 'PingFang SC' if os.uname().sysname == 'Darwin' else 'Microsoft YaHei'
+    _xlsx_font = 'PingFang SC' if sys.platform == 'darwin' else 'Microsoft YaHei'
     styles = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
               '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
               f'<fonts count="3"><font><sz val="11"/><name val="{_xlsx_font}"/></font>'

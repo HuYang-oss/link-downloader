@@ -43,17 +43,9 @@ def link_key(link):
 
 
 def system_proxy():
-    """Windows「设置 → 网络 → 代理」里设置的代理（Clash、v2rayN 的「系统代理」模式就是这个）。"""
-    try:
-        px = urllib.request.getproxies()
-    except Exception:  # noqa: BLE001
-        return ''
-    for key in ('https', 'http'):
-        u = px.get(key) or ''
-        if u:
-            return re.sub(r'^https://', 'http://', u)       # Windows 的系统代理都是 HTTP 代理
-    u = px.get('socks') or ''
-    return re.sub(r'^socks4?a?://', 'socks5://', u) if u else ''
+    """读取系统代理（Clash / v2rayN / macOS 系统代理设置）。"""
+    from .platform_utils import system_proxy as _sys_proxy
+    return _sys_proxy()
 
 
 _RESERVED_NAMES = {'CON', 'PRN', 'AUX', 'NUL', *(f'COM{i}' for i in range(1, 10)), *(f'LPT{i}' for i in range(1, 10))}

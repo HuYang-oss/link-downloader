@@ -137,7 +137,7 @@ class Engine(QObject):
         self._message.connect(self._dispatch)
 
     # ---------------------------------------------------------------- 启动 / 停止
-    def start(self, download_dir):
+    def start(self, download_dir, proxy=''):
         self._download_dir = download_dir
         exe = engine_path()
         if not os.path.isfile(exe):
@@ -150,10 +150,19 @@ class Engine(QObject):
             key = secure_store.get_macos_master_key_hex()
             if key:
                 env['PAN_ENGINE_KEY'] = key
-            if not any(env.get(k) for k in ('HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy')):
-                sp = system_proxy()
-                if sp:
-                    env['HTTP_PROXY'] = env['HTTPS_PROXY'] = sp
+        px = (proxy or '').strip()
+        if px:
+            if '://' not in px:
+                px = f'http://{px}'
+            env['HTTP_PROXY'] = env['HTTPS_PROXY'] = env['ALL_PROXY'] = px
+        elif IS_MAC and not any(
+            env.get(k) for k in ('HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy')
+        ):
+            sp = system_proxy()
+            if sp:
+                env['HTTP_PROXY'] = env['HTTPS_PROXY'] = sp
+                if sp.lower().startswith('socks'):
+                    env['ALL_PROXY'] = sp
         try:
             self.proc = subprocess.Popen(
                 [exe, '-data', DATA_DIR, '-download', download_dir, '-app-version', APP_VERSION],
